@@ -1,0 +1,16 @@
+SkyScatter for FSX - EXPERIMENTAL
+
+Before installing:
+ - Close Flight Simulator X.
+ - FSX must run in DirectX 9 mode (turn OFF "Preview DirectX 10").
+
+The installer will:
+ - Copy skyscatter.dll and skyscatter.ini to the folder you choose.
+ - Add a SkyScatter entry to your DLL.XML
+   (%APPDATA%\Microsoft\Flight Simulator X\DLL.XML).
+   A backup is saved as DLL.XML.skyscatter.bak.
+
+The uninstaller removes the entry from DLL.XML again.
+
+Hotkeys in FSX (hold Ctrl+Shift): F10 toggle, F11 mask mode,
+arrows = sun position, PgUp/PgDn = strength, F12 = dump to log.
