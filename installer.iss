@@ -33,6 +33,7 @@ Type: dirifempty; Name: "{app}"
 [Code]
 const
   CRLF = #13#10;
+  EndTag = '</Launch.Addon>';
 
 function DllXmlPath: string;
 begin
@@ -78,8 +79,6 @@ end;
 
 { Removes every <Launch.Addon> block whose <Name> is SkyScatter. }
 procedure RemoveAddon(var S: string);
-const
-  EndTag = '</Launch.Addon>';
 var
   p, a, b: Integer;
 begin
