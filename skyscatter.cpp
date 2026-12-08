@@ -12,6 +12,9 @@
 
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
+#include <tlhelp32.h>
+#include <ctype.h>
+#include <string.h>
 #include <d3d9.h>
 #include <math.h>
 #include <stdio.h>
@@ -331,25 +334,28 @@ static void DrawOverlay(IDirect3DDevice9* d) {
 typedef HRESULT (WINAPI* PresentFn)(IDirect3DDevice9*, const RECT*, const RECT*, HWND, const RGNDATA*);
 typedef HRESULT (WINAPI* ResetFn)(IDirect3DDevice9*, D3DPRESENT_PARAMETERS*);
 typedef HRESULT (WINAPI* SetTransformFn)(IDirect3DDevice9*, D3DTRANSFORMSTATETYPE, const D3DMATRIX*);
-
 typedef HRESULT (WINAPI* EndSceneFn)(IDirect3DDevice9*);
 typedef HRESULT (WINAPI* SetVSCFn)(IDirect3DDevice9*, UINT, const float*, UINT);
+typedef HRESULT (WINAPI* SCPresentFn)(IDirect3DSwapChain9*, const RECT*, const RECT*, HWND, const RGNDATA*, DWORD);
 
 struct Orig { PresentFn present; ResetFn reset; SetTransformFn setT; EndSceneFn endScene; SetVSCFn setVSC; };
-static Orig  g_o[2];
-static void* g_vt[2];
+#define MAXVT 8
+static Orig g_o[MAXVT];
+static void* g_vt[MAXVT];
+static int g_nvt;
+static SCPresentFn g_scPresent;
+static void* g_scVt;
 
-// ---- diagnostics (v0.1.1) ----
-static volatile LONG g_nPresent, g_nEnd, g_nSetT, g_nVSC, g_nVscLogged;
+// ---- diagnostics ----
+static volatile LONG g_nPresent, g_nSCPresent, g_nEnd, g_nSetT, g_nVSC, g_nVscLogged;
 static void DiagFrame(IDirect3DDevice9* d) {
     LONG f = InterlockedIncrement(&g_nPresent);
     if (f == 1) {
         void** vt = *(void***)d;
-        Log("first Present: dev=%p vtable=%p match_normal=%d match_pure=%d", (void*)d, (void*)vt,
-            (int)(vt == g_vt[0]), (int)(vt == g_vt[1]));
+        int match = -1;
+        for (int i = 0; i < g_nvt; i++) if (g_vt[i] == (void*)vt) match = i;
+        Log("first Present: dev=%p vtable=%p matches_patched_vtable=%d", (void*)d, (void*)vt, match);
     }
-    if (f == 1 || f == 120 || f == 600 || f == 3000)
-        Log("frame=%ld present=%ld endscene=%ld setT=%ld vsc=%ld", f, g_nPresent, g_nEnd, g_nSetT, g_nVSC);
 }
 
 template <int N> static HRESULT WINAPI hPresent(IDirect3DDevice9* d, const RECT* a, const RECT* b, HWND c, const RGNDATA* e) {
@@ -380,6 +386,10 @@ template <int N> static HRESULT WINAPI hVSC(IDirect3DDevice9* d, UINT reg, const
     }
     return g_o[N].setVSC(d, reg, p, cnt);
 }
+static HRESULT WINAPI hSCPresent(IDirect3DSwapChain9* sc, const RECT* a, const RECT* b, HWND c, const RGNDATA* e, DWORD f) {
+    InterlockedIncrement(&g_nSCPresent);
+    return g_scPresent(sc, a, b, c, e, f);
+}
 
 static void PatchEntry(void** vt, int idx, void* fn) {
     DWORD old;
@@ -390,17 +400,67 @@ static void PatchEntry(void** vt, int idx, void* fn) {
 
 template <int N> static void PatchTable(void** vt) {
     g_vt[N] = vt;
-    g_o[N].reset   = (ResetFn)vt[16];
-    g_o[N].present = (PresentFn)vt[17];
-    g_o[N].setT    = (SetTransformFn)vt[44];
+    g_o[N].reset    = (ResetFn)vt[16];
+    g_o[N].present  = (PresentFn)vt[17];
+    g_o[N].setT     = (SetTransformFn)vt[44];
     g_o[N].endScene = (EndSceneFn)vt[42];
-    g_o[N].setVSC  = (SetVSCFn)vt[94];
-    PatchEntry(vt, 42, (void*)&hEnd<N>);
-    PatchEntry(vt, 94, (void*)&hVSC<N>);
+    g_o[N].setVSC   = (SetVSCFn)vt[94];
     PatchEntry(vt, 16, (void*)&hReset<N>);
     PatchEntry(vt, 17, (void*)&hPresent<N>);
     PatchEntry(vt, 44, (void*)&hSetT<N>);
-    Log("patched vtable %d at %p (Present=%p)", N, vt, (void*)g_o[N].present);
+    PatchEntry(vt, 42, (void*)&hEnd<N>);
+    PatchEntry(vt, 94, (void*)&hVSC<N>);
+    Log("patched vtable #%d at %p (Present=%p)", N, (void*)vt, (void*)g_o[N].present);
+}
+
+// returns true if this vtable was new and got patched
+static bool PatchNext(void** vt) {
+    for (int i = 0; i < g_nvt; i++) if (g_vt[i] == (void*)vt) return false;
+    switch (g_nvt) {
+    case 0: PatchTable<0>(vt); break;
+    case 1: PatchTable<1>(vt); break;
+    case 2: PatchTable<2>(vt); break;
+    case 3: PatchTable<3>(vt); break;
+    case 4: PatchTable<4>(vt); break;
+    case 5: PatchTable<5>(vt); break;
+    case 6: PatchTable<6>(vt); break;
+    case 7: PatchTable<7>(vt); break;
+    default: return false;
+    }
+    g_nvt++;
+    return true;
+}
+
+static void LogModules() {
+    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPMODULE, GetCurrentProcessId());
+    if (snap == INVALID_HANDLE_VALUE) { Log("module snapshot failed"); return; }
+    MODULEENTRY32 me; me.dwSize = sizeof(me);
+    int total = 0;
+    if (Module32First(snap, &me)) {
+        do {
+            total++;
+            char low[MAX_PATH]; int i = 0;
+            for (; me.szModule[i] && i < MAX_PATH - 1; i++) low[i] = (char)tolower((unsigned char)me.szModule[i]);
+            low[i] = 0;
+            if (strstr(low, "d3d") || strstr(low, "dxgi") || strstr(low, "dxvk") || strstr(low, "reshade") ||
+                strstr(low, "overlay") || strstr(low, "voodoo") || strstr(low, "opengl") || strstr(low, "vulkan"))
+                Log("module %s  %s", me.szModule, me.szExePath);
+        } while (Module32Next(snap, &me));
+    }
+    CloseHandle(snap);
+    Log("modules total=%d  d3d10=%d d3d10_1=%d d3d11=%d dxgi=%d",
+        total, GetModuleHandleA("d3d10.dll") != 0, GetModuleHandleA("d3d10_1.dll") != 0,
+        GetModuleHandleA("d3d11.dll") != 0, GetModuleHandleA("dxgi.dll") != 0);
+}
+
+static DWORD WINAPI StatsThread(LPVOID) {
+    for (int t = 1; t <= 24; t++) {
+        Sleep(5000);
+        Log("t=%ds present=%ld scPresent=%ld endscene=%ld setT=%ld vsc=%ld", t * 5,
+            g_nPresent, g_nSCPresent, g_nEnd, g_nSetT, g_nVSC);
+        if (t == 3) LogModules();
+    }
+    return 0;
 }
 
 static DWORD WINAPI InitThread(LPVOID) {
@@ -409,6 +469,9 @@ static DWORD WINAPI InitThread(LPVOID) {
         g.enabled, g.strength, g.sunElev, g.sunAzim, g.mask, g.zUp);
 
     HMODULE d3d9 = LoadLibraryA("d3d9.dll");
+    char d3dPath[MAX_PATH] = "";
+    if (d3d9) GetModuleFileNameA(d3d9, d3dPath, MAX_PATH);
+    Log("d3d9.dll = %s", d3dPath);
     typedef IDirect3D9* (WINAPI* CreateFn)(UINT);
     CreateFn create = d3d9 ? (CreateFn)GetProcAddress(d3d9, "Direct3DCreate9") : 0;
     if (!create) { Log("Direct3DCreate9 not found"); return 0; }
@@ -417,27 +480,47 @@ static DWORD WINAPI InitThread(LPVOID) {
     if (!d3d) { Log("Direct3DCreate9 failed"); return 0; }
 
     HWND w = CreateWindowExA(0, "STATIC", "ss", WS_OVERLAPPED, 0, 0, 8, 8, 0, 0, g_mod, 0);
-    D3DPRESENT_PARAMETERS pp = {};
-    pp.Windowed = TRUE;
-    pp.SwapEffect = D3DSWAPEFFECT_DISCARD;
-    pp.BackBufferFormat = D3DFMT_UNKNOWN;
-    pp.BackBufferWidth = 8; pp.BackBufferHeight = 8;
-    pp.hDeviceWindow = w;
 
-    for (int n = 0; n < 2; n++) {
-        DWORD flags = D3DCREATE_HARDWARE_VERTEXPROCESSING | (n ? D3DCREATE_PUREDEVICE : 0);
+    const DWORD vps[3] = { D3DCREATE_HARDWARE_VERTEXPROCESSING, D3DCREATE_SOFTWARE_VERTEXPROCESSING,
+                           D3DCREATE_MIXED_VERTEXPROCESSING };
+    DWORD list[8]; int nl = 0;
+    for (int i = 0; i < 3; i++) {
+        list[nl++] = vps[i];
+        list[nl++] = vps[i] | D3DCREATE_MULTITHREADED;
+    }
+    list[nl++] = D3DCREATE_HARDWARE_VERTEXPROCESSING | D3DCREATE_PUREDEVICE;
+    list[nl++] = D3DCREATE_HARDWARE_VERTEXPROCESSING | D3DCREATE_PUREDEVICE | D3DCREATE_MULTITHREADED;
+
+    for (int n = 0; n < nl; n++) {
+        D3DPRESENT_PARAMETERS pp = {};
+        pp.Windowed = TRUE;
+        pp.SwapEffect = D3DSWAPEFFECT_DISCARD;
+        pp.BackBufferFormat = D3DFMT_UNKNOWN;
+        pp.BackBufferWidth = 8; pp.BackBufferHeight = 8;
+        pp.hDeviceWindow = w;
         IDirect3DDevice9* dev = 0;
-        HRESULT hr = d3d->CreateDevice(D3DADAPTER_DEFAULT, D3DDEVTYPE_HAL, w, flags, &pp, &dev);
-        if (FAILED(hr) || !dev) { Log("dummy device %d failed 0x%08x", n, (unsigned)hr); continue; }
+        HRESULT hr = d3d->CreateDevice(D3DADAPTER_DEFAULT, D3DDEVTYPE_HAL, w, list[n], &pp, &dev);
+        if (FAILED(hr) || !dev) { Log("variant flags=0x%x failed 0x%08x", (unsigned)list[n], (unsigned)hr); continue; }
         void** vt = *(void***)dev;
-        if (n == 0) PatchTable<0>(vt);
-        else if (vt != g_vt[0]) PatchTable<1>(vt);
-        else Log("pure vtable identical to normal one");
+        bool isNew = PatchNext(vt);
+        Log("variant flags=0x%x ok vtable=%p %s", (unsigned)list[n], (void*)vt, isNew ? "NEW(patched)" : "same");
+        if (!g_scVt) {
+            IDirect3DSwapChain9* sc = 0;
+            if (SUCCEEDED(dev->GetSwapChain(0, &sc)) && sc) {
+                void** sv = *(void***)sc;
+                g_scVt = sv;
+                g_scPresent = (SCPresentFn)sv[3];
+                PatchEntry(sv, 3, (void*)&hSCPresent);
+                Log("patched swapchain vtable at %p (Present=%p)", (void*)sv, (void*)g_scPresent);
+                sc->Release();
+            }
+        }
         dev->Release();
     }
     d3d->Release();
     if (w) DestroyWindow(w);
-    Log("init done");
+    Log("init done, %d distinct device vtable(s) patched", g_nvt);
+    CreateThread(0, 0, StatsThread, 0, 0, 0);
     return 0;
 }
 
@@ -458,7 +541,7 @@ BOOL WINAPI DllMain(HINSTANCE h, DWORD reason, LPVOID) {
         sprintf(g_ini, "%s\\skyscatter.ini", g_dir);
         char lp[MAX_PATH]; sprintf(lp, "%s\\skyscatter.log", g_dir);
         g_log = fopen(lp, "w");
-        Log("SkyScatter v0.1.1-diag loaded");
+        Log("SkyScatter v0.1.2-diag loaded");
     }
     return TRUE;
 }
