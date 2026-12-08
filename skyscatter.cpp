@@ -332,11 +332,28 @@ typedef HRESULT (WINAPI* PresentFn)(IDirect3DDevice9*, const RECT*, const RECT*,
 typedef HRESULT (WINAPI* ResetFn)(IDirect3DDevice9*, D3DPRESENT_PARAMETERS*);
 typedef HRESULT (WINAPI* SetTransformFn)(IDirect3DDevice9*, D3DTRANSFORMSTATETYPE, const D3DMATRIX*);
 
-struct Orig { PresentFn present; ResetFn reset; SetTransformFn setT; };
+typedef HRESULT (WINAPI* EndSceneFn)(IDirect3DDevice9*);
+typedef HRESULT (WINAPI* SetVSCFn)(IDirect3DDevice9*, UINT, const float*, UINT);
+
+struct Orig { PresentFn present; ResetFn reset; SetTransformFn setT; EndSceneFn endScene; SetVSCFn setVSC; };
 static Orig  g_o[2];
 static void* g_vt[2];
 
+// ---- diagnostics (v0.1.1) ----
+static volatile LONG g_nPresent, g_nEnd, g_nSetT, g_nVSC, g_nVscLogged;
+static void DiagFrame(IDirect3DDevice9* d) {
+    LONG f = InterlockedIncrement(&g_nPresent);
+    if (f == 1) {
+        void** vt = *(void***)d;
+        Log("first Present: dev=%p vtable=%p match_normal=%d match_pure=%d", (void*)d, (void*)vt,
+            (int)(vt == g_vt[0]), (int)(vt == g_vt[1]));
+    }
+    if (f == 1 || f == 120 || f == 600 || f == 3000)
+        Log("frame=%ld present=%ld endscene=%ld setT=%ld vsc=%ld", f, g_nPresent, g_nEnd, g_nSetT, g_nVSC);
+}
+
 template <int N> static HRESULT WINAPI hPresent(IDirect3DDevice9* d, const RECT* a, const RECT* b, HWND c, const RGNDATA* e) {
+    DiagFrame(d);
     DrawOverlay(d);
     return g_o[N].present(d, a, b, c, e);
 }
@@ -345,8 +362,23 @@ template <int N> static HRESULT WINAPI hReset(IDirect3DDevice9* d, D3DPRESENT_PA
     return g_o[N].reset(d, p);
 }
 template <int N> static HRESULT WINAPI hSetT(IDirect3DDevice9* d, D3DTRANSFORMSTATETYPE t, const D3DMATRIX* m) {
+    InterlockedIncrement(&g_nSetT);
     if (m) OnTransform(t, m);
     return g_o[N].setT(d, t, m);
+}
+template <int N> static HRESULT WINAPI hEnd(IDirect3DDevice9* d) {
+    InterlockedIncrement(&g_nEnd);
+    return g_o[N].endScene(d);
+}
+template <int N> static HRESULT WINAPI hVSC(IDirect3DDevice9* d, UINT reg, const float* p, UINT cnt) {
+    LONG e = g_nEnd;
+    InterlockedIncrement(&g_nVSC);
+    if (p && cnt >= 4 && e >= 400 && e < 460 && g_nVscLogged < 900) {
+        InterlockedIncrement(&g_nVscLogged);
+        Log("VSC end=%ld reg=%u n=%u [%.3f %.3f %.3f %.3f | %.3f %.3f %.3f %.3f | %.3f %.3f %.3f %.3f | %.3f %.3f %.3f %.3f]",
+            e, reg, cnt, p[0], p[1], p[2], p[3], p[4], p[5], p[6], p[7], p[8], p[9], p[10], p[11], p[12], p[13], p[14], p[15]);
+    }
+    return g_o[N].setVSC(d, reg, p, cnt);
 }
 
 static void PatchEntry(void** vt, int idx, void* fn) {
@@ -361,6 +393,10 @@ template <int N> static void PatchTable(void** vt) {
     g_o[N].reset   = (ResetFn)vt[16];
     g_o[N].present = (PresentFn)vt[17];
     g_o[N].setT    = (SetTransformFn)vt[44];
+    g_o[N].endScene = (EndSceneFn)vt[42];
+    g_o[N].setVSC  = (SetVSCFn)vt[94];
+    PatchEntry(vt, 42, (void*)&hEnd<N>);
+    PatchEntry(vt, 94, (void*)&hVSC<N>);
     PatchEntry(vt, 16, (void*)&hReset<N>);
     PatchEntry(vt, 17, (void*)&hPresent<N>);
     PatchEntry(vt, 44, (void*)&hSetT<N>);
@@ -422,7 +458,7 @@ BOOL WINAPI DllMain(HINSTANCE h, DWORD reason, LPVOID) {
         sprintf(g_ini, "%s\\skyscatter.ini", g_dir);
         char lp[MAX_PATH]; sprintf(lp, "%s\\skyscatter.log", g_dir);
         g_log = fopen(lp, "w");
-        Log("SkyScatter v0.1 loaded");
+        Log("SkyScatter v0.1.1-diag loaded");
     }
     return TRUE;
 }
