@@ -1,0 +1,27 @@
+name: build
+on:
+  push:
+  workflow_dispatch:
+jobs:
+  win32:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x86
+      - name: Build
+        shell: cmd
+        run: cl /nologo /LD /O2 /EHsc /MT skyscatter.cpp user32.lib /Fe:skyscatter.dll
+      - name: Verify 32-bit
+        shell: cmd
+        run: dumpbin /headers skyscatter.dll | findstr /C:"machine"
+      - name: Package
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory SkyScatter | Out-Null
+          Copy-Item skyscatter.dll,skyscatter.ini,README.md SkyScatter/
+      - uses: actions/upload-artifact@v4
+        with:
+          name: SkyScatter
+          path: SkyScatter/

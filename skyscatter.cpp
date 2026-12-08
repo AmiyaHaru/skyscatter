@@ -1,0 +1,428 @@
+// skyscatter.cpp - FSX D3D9 sky-scattering post-process, v0.1 (EXPERIMENTAL)
+// 32-bit (x86) build only. Loaded by FSX through DLL.XML (exports DLLStart/DLLStop).
+//
+// How it works:
+//  1. Creates dummy D3D9 devices (normal + pure) and patches the shared device vtables
+//     (Reset, Present, SetTransform). The vtable lives in d3d9.dll, so FSX's own device is hit.
+//  2. SetTransform(VIEW/PROJECTION) gives the camera basis + FOV.
+//  3. In Present: copy backbuffer -> texture, draw a fullscreen quad with a ps_2_b shader that
+//     computes single-scattering (Rayleigh + Mie) sky colour and blends it over "sky-like" pixels.
+//
+// Known limits: no depth access -> sky mask is a heuristic (see mask_mode in the ini).
+
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#include <d3d9.h>
+#include <math.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <stdarg.h>
+
+// ---- minimal d3dx9 declarations (no DX SDK needed; d3dx9_xx.dll loaded at runtime) ----
+struct ID3DXBuffer : public IUnknown {
+    virtual LPVOID STDMETHODCALLTYPE GetBufferPointer() = 0;
+    virtual DWORD  STDMETHODCALLTYPE GetBufferSize() = 0;
+};
+typedef HRESULT (WINAPI* D3DXCompileShaderFn)(LPCSTR, UINT, const void*, void*, LPCSTR, LPCSTR,
+                                              DWORD, ID3DXBuffer**, ID3DXBuffer**, void**);
+
+// ---- globals ----
+static HMODULE g_mod;
+static char g_dir[MAX_PATH], g_ini[MAX_PATH];
+static FILE* g_log;
+
+static void Log(const char* f, ...) {
+    if (!g_log) return;
+    va_list a; va_start(a, f); vfprintf(g_log, f, a); va_end(a);
+    fputc('\n', g_log); fflush(g_log);
+}
+
+struct Cfg {
+    int   enabled = 1;
+    float strength = 0.85f;   // 0..1 blend of computed sky over sky pixels
+    float sunElev = 25.f;     // degrees above horizon (manual for now)
+    float sunAzim = 90.f;     // degrees, 0 = world north axis, clockwise
+    float haze = 1.f;         // aerosol amount
+    float exposure = 1.f;
+    float sunI = 3.f;         // sun intensity
+    int   mask = 2;           // 0 = whole screen (debug), 1 = above horizon, 2 = horizon + blue-ish pixels
+    int   zUp = 0;            // 0 = world Y is up, 1 = world Z is up
+} g;
+
+static float F(const char* k, float def) {
+    char b[64], d[64]; sprintf(d, "%g", def);
+    GetPrivateProfileStringA("SkyScatter", k, d, b, 64, g_ini);
+    return (float)atof(b);
+}
+static void LoadCfg() {
+    g.enabled  = (int)F("enabled", 1);
+    g.strength = F("strength", 0.85f);
+    g.sunElev  = F("sun_elev", 25.f);
+    g.sunAzim  = F("sun_azim", 90.f);
+    g.haze     = F("haze", 1.f);
+    g.exposure = F("exposure", 1.f);
+    g.sunI     = F("sun_intensity", 3.f);
+    g.mask     = (int)F("mask_mode", 2);
+    g.zUp      = (int)F("world_up_z", 0);
+}
+
+// ---- camera state from SetTransform ----
+static D3DMATRIX g_view, g_proj;
+static bool g_persp, g_haveView, g_havePersp;
+static int  g_logView, g_logProj;
+
+static bool IsIdentity(const D3DMATRIX* m) {
+    const float* p = &m->_11;
+    for (int i = 0; i < 16; i++) {
+        float e = (i % 5 == 0) ? 1.f : 0.f;
+        if (fabsf(p[i] - e) > 1e-4f) return false;
+    }
+    return true;
+}
+static void OnTransform(D3DTRANSFORMSTATETYPE t, const D3DMATRIX* m) {
+    if (t == D3DTS_PROJECTION) {
+        g_persp = fabsf(m->_44) < 1e-6f && fabsf(fabsf(m->_34) - 1.f) < 1e-3f;
+        if (g_persp) { g_proj = *m; g_havePersp = true; }
+        if (g_logProj < 12) {
+            g_logProj++;
+            Log("PROJ persp=%d  _11=%g _22=%g _33=%g _34=%g _43=%g _44=%g",
+                (int)g_persp, m->_11, m->_22, m->_33, m->_34, m->_43, m->_44);
+        }
+    } else if (t == D3DTS_VIEW) {
+        if (g_persp && !IsIdentity(m)) { g_view = *m; g_haveView = true; }
+        if (g_logView < 12) {
+            g_logView++;
+            Log("VIEW  r1=(%g %g %g) r2=(%g %g %g) r3=(%g %g %g) t=(%g %g %g)",
+                m->_11, m->_12, m->_13, m->_21, m->_22, m->_23, m->_31, m->_32, m->_33,
+                m->_41, m->_42, m->_43);
+        }
+    }
+}
+
+// ---- shader ----
+static const char* kPS = R"HLSL(
+sampler2D scene : register(s0);
+float4 c0 : register(c0); // fwd.xyz, tanHalfX
+float4 c1 : register(c1); // right.xyz, tanHalfY
+float4 c2 : register(c2); // camUp.xyz, strength
+float4 c3 : register(c3); // sunDir.xyz, sunIntensity
+float4 c4 : register(c4); // haze, exposure, -, maskMode
+float4 c5 : register(c5); // worldUp.xyz
+
+float3 atmos(float3 v, float3 s, float3 up)
+{
+    float h  = max(dot(v, up), 0.0);
+    float sy = dot(s, up);
+    float mu = dot(v, s);
+
+    float3 bR  = float3(0.042, 0.098, 0.24);
+    float  bM  = 0.05 * c4.x;
+    float3 ext = bR + bM;
+
+    float am = 1.0 / (h + 0.12);
+    float sm = 1.0 / (max(sy, 0.0) + 0.08);
+
+    float g  = 0.76;
+    float pR = 0.75 * (1.0 + mu * mu);
+    float pM = 1.5 * (1.0 - g * g) / (2.0 + g * g) * (1.0 + mu * mu)
+             / pow(1.0 + g * g - 2.0 * g * mu, 1.5);
+
+    float3 sunT = exp(-ext * sm);
+    float3 fac  = 1.0 - exp(-ext * am);
+    float3 L    = c3.w * sunT * ((bR * pR + bM * pM) / ext) * fac;
+
+    float day = saturate((sy + 0.1) / 0.2);
+    L *= day;
+    L += float3(0.02, 0.03, 0.07) * saturate((sy + 0.3) / 0.3) * fac; // twilight blue
+    L += float3(0.004, 0.006, 0.012);                                   // night floor
+
+    float disc = pow(max(mu, 0.001), 40000.0) * saturate(h * 50.0);
+    L += sunT * c3.w * 4.0 * disc;
+
+    float3 c = 1.0 - exp(-L * c4.y);
+    return pow(max(c, 0.0001), 0.4545);
+}
+
+float4 main(float2 uv : TEXCOORD0) : COLOR
+{
+    float4 sc = tex2D(scene, uv);
+    float2 n  = float2(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0);
+    float3 v  = normalize(c0.xyz + n.x * c0.w * c1.xyz + n.y * c1.w * c2.xyz);
+
+    float up   = dot(v, c5.xyz);
+    float hor  = smoothstep(-0.03, 0.02, up);
+    float blue = saturate((sc.b - sc.r) * 4.0 + 0.1);
+
+    float mH = lerp(1.0, hor,  step(0.5, c4.w));
+    float mB = lerp(1.0, blue, step(1.5, c4.w));
+    float m  = c2.w * mH * mB;
+
+    float3 a = atmos(v, normalize(c3.xyz), c5.xyz);
+    return float4(lerp(sc.rgb, a, m), 1.0);
+}
+)HLSL";
+
+static ID3DXBuffer* g_psBuf;
+static ID3DXBuffer* CompilePS() {
+    for (int v = 43; v >= 24; --v) {
+        char n[32]; sprintf(n, "d3dx9_%d.dll", v);
+        HMODULE m = LoadLibraryA(n);
+        if (!m) continue;
+        D3DXCompileShaderFn fn = (D3DXCompileShaderFn)GetProcAddress(m, "D3DXCompileShader");
+        if (!fn) continue;
+        ID3DXBuffer *code = 0, *err = 0;
+        HRESULT hr = fn(kPS, (UINT)strlen(kPS), 0, 0, "main", "ps_2_b", 0, &code, &err, 0);
+        if (SUCCEEDED(hr) && code) { Log("shader compiled with %s", n); return code; }
+        if (err) { Log("shader error (%s): %s", n, (const char*)err->GetBufferPointer()); err->Release(); }
+        return 0;
+    }
+    Log("no d3dx9_xx.dll found");
+    return 0;
+}
+
+// ---- per-device resources ----
+static IDirect3DDevice9*      rdev;
+static IDirect3DTexture9*     rTex;
+static IDirect3DSurface9*     rTexSurf;
+static IDirect3DPixelShader9* rPS;
+static IDirect3DStateBlock9*  rSB;
+static UINT rW, rH;
+static bool g_failed;
+
+#define REL(p) do { if (p) { (p)->Release(); (p) = 0; } } while (0)
+
+static void ReleaseRes() {
+    REL(rSB); REL(rPS); REL(rTexSurf); REL(rTex);
+    rdev = 0; rW = rH = 0;
+}
+static bool CreateRes(IDirect3DDevice9* d, const D3DSURFACE_DESC& bd) {
+    HRESULT hr = d->CreateTexture(bd.Width, bd.Height, 1, D3DUSAGE_RENDERTARGET, bd.Format,
+                                  D3DPOOL_DEFAULT, &rTex, 0);
+    if (FAILED(hr)) { Log("CreateTexture failed 0x%08x fmt=%d", (unsigned)hr, (int)bd.Format); ReleaseRes(); return false; }
+    rTex->GetSurfaceLevel(0, &rTexSurf);
+    if (!g_psBuf) g_psBuf = CompilePS();
+    if (!g_psBuf) { ReleaseRes(); return false; }
+    hr = d->CreatePixelShader((const DWORD*)g_psBuf->GetBufferPointer(), &rPS);
+    if (FAILED(hr)) { Log("CreatePixelShader failed 0x%08x", (unsigned)hr); ReleaseRes(); return false; }
+    hr = d->CreateStateBlock(D3DSBT_ALL, &rSB);
+    if (FAILED(hr)) { Log("CreateStateBlock failed 0x%08x", (unsigned)hr); ReleaseRes(); return false; }
+    rdev = d; rW = bd.Width; rH = bd.Height;
+    Log("resources created %ux%u fmt=%d", rW, rH, (int)bd.Format);
+    return true;
+}
+
+// ---- helpers ----
+static void Norm(float* v) {
+    float l = sqrtf(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]);
+    if (l > 1e-6f) { v[0] /= l; v[1] /= l; v[2] /= l; }
+}
+static float Clamp(float x, float a, float b) { return x < a ? a : (x > b ? b : x); }
+
+static bool Down(int vk) { return (GetAsyncKeyState(vk) & 0x8000) != 0; }
+static bool Edge(int vk) {
+    static bool prev[256];
+    bool d = Down(vk), r = d && !prev[vk];
+    prev[vk] = d;
+    return r;
+}
+// Ctrl+Shift + F10 toggle | F11 mask mode | F12 dump to log | arrows sun | PgUp/PgDn strength
+static void Hotkeys() {
+    bool e10 = Edge(VK_F10), e11 = Edge(VK_F11), e12 = Edge(VK_F12);
+    if (!(Down(VK_CONTROL) && Down(VK_SHIFT))) return;
+    if (e10) g.enabled = !g.enabled;
+    if (e11) g.mask = (g.mask + 1) % 3;
+    if (e12) Log("DUMP enabled=%d strength=%.2f sun_elev=%.1f sun_azim=%.1f mask_mode=%d world_up_z=%d",
+                 g.enabled, g.strength, g.sunElev, g.sunAzim, g.mask, g.zUp);
+    if (Down(VK_UP))    g.sunElev = Clamp(g.sunElev + 0.3f, -30.f, 90.f);
+    if (Down(VK_DOWN))  g.sunElev = Clamp(g.sunElev - 0.3f, -30.f, 90.f);
+    if (Down(VK_RIGHT)) g.sunAzim = fmodf(g.sunAzim + 0.6f + 360.f, 360.f);
+    if (Down(VK_LEFT))  g.sunAzim = fmodf(g.sunAzim - 0.6f + 360.f, 360.f);
+    if (Down(VK_PRIOR)) g.strength = Clamp(g.strength + 0.01f, 0.f, 1.f);
+    if (Down(VK_NEXT))  g.strength = Clamp(g.strength - 0.01f, 0.f, 1.f);
+}
+
+// ---- overlay ----
+struct Vtx { float x, y, z, rhw, u, v; };
+
+static void DrawOverlay(IDirect3DDevice9* d) {
+    Hotkeys();
+    if (!g.enabled || g_failed || !g_haveView || !g_havePersp) return;
+
+    IDirect3DSurface9* bb = 0;
+    if (FAILED(d->GetBackBuffer(0, 0, D3DBACKBUFFER_TYPE_MONO, &bb)) || !bb) return;
+    D3DSURFACE_DESC bd; bb->GetDesc(&bd);
+
+    if (d != rdev || bd.Width != rW || bd.Height != rH) {
+        ReleaseRes();
+        if (!CreateRes(d, bd)) { g_failed = true; bb->Release(); return; }
+    }
+
+    // camera basis (world space) from the view matrix, D3D row-vector convention
+    float right[3] = { g_view._11, g_view._21, g_view._31 };
+    float up[3]    = { g_view._12, g_view._22, g_view._32 };
+    float fwd[3]   = { g_view._13, g_view._23, g_view._33 };
+    Norm(right); Norm(up); Norm(fwd);
+    float tanX = 1.f / g_proj._11, tanY = 1.f / g_proj._22;
+
+    float e = g.sunElev * 0.0174533f, a = g.sunAzim * 0.0174533f, ce = cosf(e);
+    float sun[3], wup[3];
+    if (g.zUp) { sun[0] = ce * sinf(a); sun[1] = ce * cosf(a); sun[2] = sinf(e); wup[0] = 0; wup[1] = 0; wup[2] = 1; }
+    else       { sun[0] = ce * sinf(a); sun[1] = sinf(e); sun[2] = ce * cosf(a); wup[0] = 0; wup[1] = 1; wup[2] = 0; }
+
+    float K[6][4] = {
+        { fwd[0],   fwd[1],   fwd[2],   tanX },
+        { right[0], right[1], right[2], tanY },
+        { up[0],    up[1],    up[2],    g.strength },
+        { sun[0],   sun[1],   sun[2],   g.sunI },
+        { g.haze,   g.exposure, 0.f,    (float)g.mask },
+        { wup[0],   wup[1],   wup[2],   0.f },
+    };
+
+    rSB->Capture();
+    IDirect3DSurface9 *oldRT = 0, *oldDS = 0;
+    d->GetRenderTarget(0, &oldRT);
+    d->GetDepthStencilSurface(&oldDS);
+
+    if (SUCCEEDED(d->StretchRect(bb, 0, rTexSurf, 0, D3DTEXF_NONE))) {
+        d->SetRenderTarget(0, bb);
+        D3DVIEWPORT9 vp = { 0, 0, bd.Width, bd.Height, 0.f, 1.f };
+        d->SetViewport(&vp);
+
+        d->SetRenderState(D3DRS_ZENABLE, FALSE);
+        d->SetRenderState(D3DRS_ZWRITEENABLE, FALSE);
+        d->SetRenderState(D3DRS_ALPHABLENDENABLE, FALSE);
+        d->SetRenderState(D3DRS_ALPHATESTENABLE, FALSE);
+        d->SetRenderState(D3DRS_CULLMODE, D3DCULL_NONE);
+        d->SetRenderState(D3DRS_STENCILENABLE, FALSE);
+        d->SetRenderState(D3DRS_FOGENABLE, FALSE);
+        d->SetRenderState(D3DRS_SCISSORTESTENABLE, FALSE);
+        d->SetRenderState(D3DRS_COLORWRITEENABLE, 0xF);
+        d->SetRenderState(D3DRS_SRGBWRITEENABLE, FALSE);
+        d->SetSamplerState(0, D3DSAMP_MINFILTER, D3DTEXF_POINT);
+        d->SetSamplerState(0, D3DSAMP_MAGFILTER, D3DTEXF_POINT);
+        d->SetSamplerState(0, D3DSAMP_MIPFILTER, D3DTEXF_NONE);
+        d->SetSamplerState(0, D3DSAMP_ADDRESSU, D3DTADDRESS_CLAMP);
+        d->SetSamplerState(0, D3DSAMP_ADDRESSV, D3DTADDRESS_CLAMP);
+        d->SetSamplerState(0, D3DSAMP_SRGBTEXTURE, FALSE);
+
+        d->SetTexture(0, rTex);
+        d->SetVertexShader(0);
+        d->SetPixelShader(rPS);
+        d->SetPixelShaderConstantF(0, &K[0][0], 6);
+        d->SetFVF(D3DFVF_XYZRHW | D3DFVF_TEX1);
+
+        float w = (float)bd.Width, h = (float)bd.Height;
+        Vtx q[4] = {
+            { -0.5f,  -0.5f, 0.f, 1.f, 0.f, 0.f },
+            { w-0.5f, -0.5f, 0.f, 1.f, 1.f, 0.f },
+            { -0.5f, h-0.5f, 0.f, 1.f, 0.f, 1.f },
+            { w-0.5f, h-0.5f, 0.f, 1.f, 1.f, 1.f },
+        };
+        d->DrawPrimitiveUP(D3DPT_TRIANGLESTRIP, 2, q, sizeof(Vtx));
+    }
+
+    d->SetRenderTarget(0, oldRT);
+    d->SetDepthStencilSurface(oldDS);
+    rSB->Apply();
+    REL(oldRT); REL(oldDS); REL(bb);
+}
+
+// ---- hooks (templated so each vtable keeps its own original pointers) ----
+typedef HRESULT (WINAPI* PresentFn)(IDirect3DDevice9*, const RECT*, const RECT*, HWND, const RGNDATA*);
+typedef HRESULT (WINAPI* ResetFn)(IDirect3DDevice9*, D3DPRESENT_PARAMETERS*);
+typedef HRESULT (WINAPI* SetTransformFn)(IDirect3DDevice9*, D3DTRANSFORMSTATETYPE, const D3DMATRIX*);
+
+struct Orig { PresentFn present; ResetFn reset; SetTransformFn setT; };
+static Orig  g_o[2];
+static void* g_vt[2];
+
+template <int N> static HRESULT WINAPI hPresent(IDirect3DDevice9* d, const RECT* a, const RECT* b, HWND c, const RGNDATA* e) {
+    DrawOverlay(d);
+    return g_o[N].present(d, a, b, c, e);
+}
+template <int N> static HRESULT WINAPI hReset(IDirect3DDevice9* d, D3DPRESENT_PARAMETERS* p) {
+    ReleaseRes(); g_failed = false;
+    return g_o[N].reset(d, p);
+}
+template <int N> static HRESULT WINAPI hSetT(IDirect3DDevice9* d, D3DTRANSFORMSTATETYPE t, const D3DMATRIX* m) {
+    if (m) OnTransform(t, m);
+    return g_o[N].setT(d, t, m);
+}
+
+static void PatchEntry(void** vt, int idx, void* fn) {
+    DWORD old;
+    VirtualProtect(&vt[idx], sizeof(void*), PAGE_READWRITE, &old);
+    vt[idx] = fn;
+    VirtualProtect(&vt[idx], sizeof(void*), old, &old);
+}
+
+template <int N> static void PatchTable(void** vt) {
+    g_vt[N] = vt;
+    g_o[N].reset   = (ResetFn)vt[16];
+    g_o[N].present = (PresentFn)vt[17];
+    g_o[N].setT    = (SetTransformFn)vt[44];
+    PatchEntry(vt, 16, (void*)&hReset<N>);
+    PatchEntry(vt, 17, (void*)&hPresent<N>);
+    PatchEntry(vt, 44, (void*)&hSetT<N>);
+    Log("patched vtable %d at %p (Present=%p)", N, vt, (void*)g_o[N].present);
+}
+
+static DWORD WINAPI InitThread(LPVOID) {
+    LoadCfg();
+    Log("config: enabled=%d strength=%.2f sun_elev=%.1f sun_azim=%.1f mask=%d zUp=%d",
+        g.enabled, g.strength, g.sunElev, g.sunAzim, g.mask, g.zUp);
+
+    HMODULE d3d9 = LoadLibraryA("d3d9.dll");
+    typedef IDirect3D9* (WINAPI* CreateFn)(UINT);
+    CreateFn create = d3d9 ? (CreateFn)GetProcAddress(d3d9, "Direct3DCreate9") : 0;
+    if (!create) { Log("Direct3DCreate9 not found"); return 0; }
+
+    IDirect3D9* d3d = create(D3D_SDK_VERSION);
+    if (!d3d) { Log("Direct3DCreate9 failed"); return 0; }
+
+    HWND w = CreateWindowExA(0, "STATIC", "ss", WS_OVERLAPPED, 0, 0, 8, 8, 0, 0, g_mod, 0);
+    D3DPRESENT_PARAMETERS pp = {};
+    pp.Windowed = TRUE;
+    pp.SwapEffect = D3DSWAPEFFECT_DISCARD;
+    pp.BackBufferFormat = D3DFMT_UNKNOWN;
+    pp.BackBufferWidth = 8; pp.BackBufferHeight = 8;
+    pp.hDeviceWindow = w;
+
+    for (int n = 0; n < 2; n++) {
+        DWORD flags = D3DCREATE_HARDWARE_VERTEXPROCESSING | (n ? D3DCREATE_PUREDEVICE : 0);
+        IDirect3DDevice9* dev = 0;
+        HRESULT hr = d3d->CreateDevice(D3DADAPTER_DEFAULT, D3DDEVTYPE_HAL, w, flags, &pp, &dev);
+        if (FAILED(hr) || !dev) { Log("dummy device %d failed 0x%08x", n, (unsigned)hr); continue; }
+        void** vt = *(void***)dev;
+        if (n == 0) PatchTable<0>(vt);
+        else if (vt != g_vt[0]) PatchTable<1>(vt);
+        else Log("pure vtable identical to normal one");
+        dev->Release();
+    }
+    d3d->Release();
+    if (w) DestroyWindow(w);
+    Log("init done");
+    return 0;
+}
+
+// ---- FSX DLL.XML entry points ----
+extern "C" __declspec(dllexport) void DLLStart(void) {
+    CreateThread(0, 0, InitThread, 0, 0, 0);
+}
+extern "C" __declspec(dllexport) void DLLStop(void) {
+    Log("DLLStop (hooks left in place)");
+}
+
+BOOL WINAPI DllMain(HINSTANCE h, DWORD reason, LPVOID) {
+    if (reason == DLL_PROCESS_ATTACH) {
+        g_mod = h;
+        DisableThreadLibraryCalls(h);
+        GetModuleFileNameA(h, g_dir, MAX_PATH);
+        char* s = strrchr(g_dir, '\\'); if (s) *s = 0;
+        sprintf(g_ini, "%s\\skyscatter.ini", g_dir);
+        char lp[MAX_PATH]; sprintf(lp, "%s\\skyscatter.log", g_dir);
+        g_log = fopen(lp, "w");
+        Log("SkyScatter v0.1 loaded");
+    }
+    return TRUE;
+}
