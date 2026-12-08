@@ -51,6 +51,7 @@ struct Cfg {
     float sunI = 3.f;         // sun intensity
     int   mask = 2;           // 0 = whole screen (debug), 1 = above horizon, 2 = horizon + blue-ish pixels
     int   zUp = 0;            // 0 = world Y is up, 1 = world Z is up
+    int   depthMask = 1;      // 1 = only draw where the game's depth buffer is empty (sky)
 } g;
 
 static float F(const char* k, float def) {
@@ -68,6 +69,7 @@ static void LoadCfg() {
     g.sunI     = F("sun_intensity", 3.f);
     g.mask     = (int)F("mask_mode", 2);
     g.zUp      = (int)F("world_up_z", 0);
+    g.depthMask = (int)F("depth_mask", 1);
 }
 
 // ---- camera state from SetTransform ----
@@ -231,8 +233,9 @@ static bool Edge(int vk) {
 }
 // Ctrl+Shift + F10 toggle | F11 mask mode | F12 dump to log | arrows sun | PgUp/PgDn strength
 static void Hotkeys() {
-    bool e10 = Edge(VK_F10), e11 = Edge(VK_F11), e12 = Edge(VK_F12);
+    bool e9 = Edge(VK_F9), e10 = Edge(VK_F10), e11 = Edge(VK_F11), e12 = Edge(VK_F12);
     if (!(Down(VK_CONTROL) && Down(VK_SHIFT))) return;
+    if (e9) g.depthMask = !g.depthMask;
     if (e10) g.enabled = !g.enabled;
     if (e11) g.mask = (g.mask + 1) % 3;
     if (e12) Log("DUMP enabled=%d strength=%.2f sun_elev=%.1f sun_azim=%.1f mask_mode=%d world_up_z=%d",
@@ -286,14 +289,17 @@ static void DrawOverlay(IDirect3DDevice9* d) {
     IDirect3DSurface9 *oldRT = 0, *oldDS = 0;
     d->GetRenderTarget(0, &oldRT);
     d->GetDepthStencilSurface(&oldDS);
+    bool useDepth = g.depthMask && oldDS != 0;
+    float qz = useDepth ? 1.0f : 0.0f;
 
     if (SUCCEEDED(d->StretchRect(bb, 0, rTexSurf, 0, D3DTEXF_NONE))) {
         d->SetRenderTarget(0, bb);
         D3DVIEWPORT9 vp = { 0, 0, bd.Width, bd.Height, 0.f, 1.f };
         d->SetViewport(&vp);
 
-        d->SetRenderState(D3DRS_ZENABLE, FALSE);
+        d->SetRenderState(D3DRS_ZENABLE, useDepth ? D3DZB_TRUE : D3DZB_FALSE);
         d->SetRenderState(D3DRS_ZWRITEENABLE, FALSE);
+        d->SetRenderState(D3DRS_ZFUNC, D3DCMP_LESSEQUAL);
         d->SetRenderState(D3DRS_ALPHABLENDENABLE, FALSE);
         d->SetRenderState(D3DRS_ALPHATESTENABLE, FALSE);
         d->SetRenderState(D3DRS_CULLMODE, D3DCULL_NONE);
@@ -317,10 +323,10 @@ static void DrawOverlay(IDirect3DDevice9* d) {
 
         float w = (float)bd.Width, h = (float)bd.Height;
         Vtx q[4] = {
-            { -0.5f,  -0.5f, 0.f, 1.f, 0.f, 0.f },
-            { w-0.5f, -0.5f, 0.f, 1.f, 1.f, 0.f },
-            { -0.5f, h-0.5f, 0.f, 1.f, 0.f, 1.f },
-            { w-0.5f, h-0.5f, 0.f, 1.f, 1.f, 1.f },
+            { -0.5f,  -0.5f, qz, 1.f, 0.f, 0.f },
+            { w-0.5f, -0.5f, qz, 1.f, 1.f, 0.f },
+            { -0.5f, h-0.5f, qz, 1.f, 0.f, 1.f },
+            { w-0.5f, h-0.5f, qz, 1.f, 1.f, 1.f },
         };
         d->DrawPrimitiveUP(D3DPT_TRIANGLESTRIP, 2, q, sizeof(Vtx));
     }
@@ -339,11 +345,15 @@ typedef HRESULT (WINAPI* ResetFn)(IDirect3DDevice9*, D3DPRESENT_PARAMETERS*);
 typedef HRESULT (WINAPI* SetTransformFn)(IDirect3DDevice9*, D3DTRANSFORMSTATETYPE, const D3DMATRIX*);
 typedef HRESULT (WINAPI* EndSceneFn)(IDirect3DDevice9*);
 typedef HRESULT (WINAPI* SetVSCFn)(IDirect3DDevice9*, UINT, const float*, UINT);
+typedef HRESULT (WINAPI* ClearFn)(IDirect3DDevice9*, DWORD, const D3DRECT*, DWORD, D3DCOLOR, float, DWORD);
+typedef HRESULT (WINAPI* SetRTFn)(IDirect3DDevice9*, DWORD, IDirect3DSurface9*);
+typedef HRESULT (WINAPI* DrawPFn)(IDirect3DDevice9*, D3DPRIMITIVETYPE, UINT, UINT);
+typedef HRESULT (WINAPI* DrawIPFn)(IDirect3DDevice9*, D3DPRIMITIVETYPE, INT, UINT, UINT, UINT, UINT);
 typedef HRESULT (WINAPI* SCPresentFn)(IDirect3DSwapChain9*, const RECT*, const RECT*, HWND, const RGNDATA*, DWORD);
 
 #define SLOTS 4
 #define DECL(NAME) static int g_n##NAME; static void* g_t##NAME[SLOTS]; static void* g_o##NAME[SLOTS];
-DECL(Present) DECL(Reset) DECL(SetT) DECL(End) DECL(VSC) DECL(SCPresent)
+DECL(Present) DECL(Reset) DECL(SetT) DECL(End) DECL(VSC) DECL(SCPresent) DECL(Clear) DECL(SetRT) DECL(DrawP) DECL(DrawIP)
 
 static volatile LONG g_nPresentCalls, g_nSCPresentCalls, g_nEndCalls, g_nSetTCalls, g_nVSCCalls, g_nVscLogged;
 
@@ -385,6 +395,54 @@ template <int N> static HRESULT WINAPI hSCPresent(IDirect3DSwapChain9* sc, const
     return ((SCPresentFn)g_oSCPresent[N])(sc, a, b, c, e, f);
 }
 
+// ---- draw-call sequence log (one frame, to locate where the sky is drawn) ----
+static volatile LONG g_nSeq;
+static bool SeqOn() { return g_nPresentCalls == 300 && g_nSeq < 260; }
+
+static void DescribeState(IDirect3DDevice9* d, char* buf, size_t n) {
+    IDirect3DSurface9* rt = 0; D3DSURFACE_DESC sd; memset(&sd, 0, sizeof(sd));
+    if (SUCCEEDED(d->GetRenderTarget(0, &rt)) && rt) rt->GetDesc(&sd);
+    DWORD z = 9, zw = 9, zf = 9, ab = 9;
+    d->GetRenderState(D3DRS_ZENABLE, &z); d->GetRenderState(D3DRS_ZWRITEENABLE, &zw);
+    d->GetRenderState(D3DRS_ZFUNC, &zf);  d->GetRenderState(D3DRS_ALPHABLENDENABLE, &ab);
+    IDirect3DPixelShader9* ps = 0; d->GetPixelShader(&ps);
+    IDirect3DVertexShader9* vs = 0; d->GetVertexShader(&vs);
+    IDirect3DBaseTexture9* t0 = 0; d->GetTexture(0, &t0);
+    D3DSURFACE_DESC td; memset(&td, 0, sizeof(td));
+    if (t0 && t0->GetType() == D3DRTYPE_TEXTURE) ((IDirect3DTexture9*)t0)->GetLevelDesc(0, &td);
+    _snprintf(buf, n, "rt=%p %ux%u z=%lu zw=%lu zf=%lu ab=%lu ps=%p vs=%p tex0=%p %ux%u fmt=%d",
+              (void*)rt, sd.Width, sd.Height, z, zw, zf, ab, (void*)ps, (void*)vs, (void*)t0, td.Width, td.Height, (int)td.Format);
+    buf[n - 1] = 0;
+    REL(rt); REL(ps); REL(vs); REL(t0);
+}
+
+template <int N> static HRESULT WINAPI hClear(IDirect3DDevice9* d, DWORD cnt, const D3DRECT* r, DWORD fl, D3DCOLOR c, float z, DWORD st) {
+    if (SeqOn()) { LONG k = InterlockedIncrement(&g_nSeq); Log("#%ld CLEAR cnt=%u flags=0x%x color=%08x z=%.2f st=%u", k, cnt, fl, (unsigned)c, z, st); }
+    return ((ClearFn)g_oClear[N])(d, cnt, r, fl, c, z, st);
+}
+template <int N> static HRESULT WINAPI hSetRT(IDirect3DDevice9* d, DWORD idx, IDirect3DSurface9* s) {
+    if (SeqOn()) {
+        LONG k = InterlockedIncrement(&g_nSeq);
+        D3DSURFACE_DESC sd; memset(&sd, 0, sizeof(sd)); if (s) s->GetDesc(&sd);
+        Log("#%ld SETRT idx=%u surf=%p %ux%u fmt=%d", k, idx, (void*)s, sd.Width, sd.Height, (int)sd.Format);
+    }
+    return ((SetRTFn)g_oSetRT[N])(d, idx, s);
+}
+template <int N> static HRESULT WINAPI hDrawP(IDirect3DDevice9* d, D3DPRIMITIVETYPE t, UINT sv, UINT pc) {
+    if (SeqOn()) {
+        LONG k = InterlockedIncrement(&g_nSeq); char b[300]; DescribeState(d, b, sizeof(b));
+        Log("#%ld DRAW type=%d start=%u prims=%u %s", k, (int)t, sv, pc, b);
+    }
+    return ((DrawPFn)g_oDrawP[N])(d, t, sv, pc);
+}
+template <int N> static HRESULT WINAPI hDrawIP(IDirect3DDevice9* d, D3DPRIMITIVETYPE t, INT bvi, UINT minv, UINT nv, UINT si, UINT pc) {
+    if (SeqOn()) {
+        LONG k = InterlockedIncrement(&g_nSeq); char b[300]; DescribeState(d, b, sizeof(b));
+        Log("#%ld DRAWI type=%d base=%d minV=%u nV=%u start=%u prims=%u %s", k, (int)t, bvi, minv, nv, si, pc, b);
+    }
+    return ((DrawIPFn)g_oDrawIP[N])(d, t, bvi, minv, nv, si, pc);
+}
+
 static bool AddHook(void* target, void* detour, void** orig, const char* name) {
     MH_STATUS st = MH_CreateHook(target, detour, orig);
     if (st != MH_OK) { Log("  hook %s target=%p CREATE failed: %s", name, target, MH_StatusToString(st)); return false; }
@@ -405,7 +463,7 @@ static void Install##NAME(void* t) { \
     int n = g_n##NAME; \
     if (AddHook(t, det, &g_o##NAME[n], #NAME)) { g_t##NAME[n] = t; g_n##NAME++; } \
 }
-INSTALL(Present) INSTALL(Reset) INSTALL(SetT) INSTALL(End) INSTALL(VSC) INSTALL(SCPresent)
+INSTALL(Present) INSTALL(Reset) INSTALL(SetT) INSTALL(End) INSTALL(VSC) INSTALL(SCPresent) INSTALL(Clear) INSTALL(SetRT) INSTALL(DrawP) INSTALL(DrawIP)
 
 static void LogModules() {
     HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPMODULE, GetCurrentProcessId());
@@ -488,6 +546,10 @@ static DWORD WINAPI InitThread(LPVOID) {
         InstallSetT(vt[44]);
         InstallEnd(vt[42]);
         InstallVSC(vt[94]);
+        InstallClear(vt[43]);
+        InstallSetRT(vt[37]);
+        InstallDrawP(vt[81]);
+        InstallDrawIP(vt[82]);
         if (!scDone) {
             IDirect3DSwapChain9* sc = 0;
             if (SUCCEEDED(dev->GetSwapChain(0, &sc)) && sc) {
@@ -525,7 +587,7 @@ BOOL WINAPI DllMain(HINSTANCE h, DWORD reason, LPVOID) {
         sprintf(g_ini, "%s\\skyscatter.ini", g_dir);
         char lp[MAX_PATH]; sprintf(lp, "%s\\skyscatter.log", g_dir);
         g_log = fopen(lp, "w");
-        Log("SkyScatter v0.1.3-diag loaded");
+        Log("SkyScatter v0.1.4-diag loaded");
     }
     return TRUE;
 }
