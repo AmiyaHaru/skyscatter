@@ -14,16 +14,19 @@ jobs:
       - uses: ilammy/msvc-dev-cmd@v1
         with:
           arch: x86
+      - name: Fetch MinHook
+        shell: cmd
+        run: git clone --depth 1 --branch v1.3.3 https://github.com/TsudaKageyu/minhook.git minhook
       - name: Build DLL
         shell: cmd
-        run: cl /nologo /LD /O2 /EHsc /MT skyscatter.cpp user32.lib /Fe:skyscatter.dll
+        run: cl /nologo /LD /O2 /EHsc /MT /Iminhook\include skyscatter.cpp minhook\src\buffer.c minhook\src\hook.c minhook\src\trampoline.c minhook\src\hde\hde32.c user32.lib /Fe:skyscatter.dll
       - name: Verify 32-bit
         shell: cmd
         run: dumpbin /headers skyscatter.dll | findstr /C:"machine"
       - name: Build installer
         shell: pwsh
         run: |
-          $v = "0.1.2"
+          $v = "0.1.3"
           if ($env:GITHUB_REF -like "refs/tags/v*") { $v = $env:GITHUB_REF_NAME.TrimStart("v") }
           $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
           if (-not (Test-Path $iscc)) { choco install innosetup -y --no-progress }
