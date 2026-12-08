@@ -43,7 +43,7 @@ static void Log(const char* f, ...) {
 
 struct Cfg {
     int   enabled = 1;
-    float strength = 0.85f;   // 0..1 blend of computed sky over sky pixels
+    float strength = 0.9f;   // 0..1 blend of computed sky over sky pixels
     float sunElev = 25.f;     // degrees above horizon (manual for now)
     float sunAzim = 90.f;     // degrees, 0 = world north axis, clockwise
     float haze = 1.f;         // aerosol amount
@@ -61,7 +61,7 @@ static float F(const char* k, float def) {
 }
 static void LoadCfg() {
     g.enabled  = (int)F("enabled", 1);
-    g.strength = F("strength", 0.85f);
+    g.strength = F("strength", 0.9f);
     g.sunElev  = F("sun_elev", 25.f);
     g.sunAzim  = F("sun_azim", 90.f);
     g.haze     = F("haze", 1.f);
@@ -115,38 +115,54 @@ float4 c3 : register(c3); // sunDir.xyz, sunIntensity
 float4 c4 : register(c4); // haze, exposure, -, maskMode
 float4 c5 : register(c5); // worldUp.xyz
 
+float3 skyGrad(float h)
+{
+    float3 c = float3(0.882, 0.910, 0.925);
+    c = lerp(c, float3(0.824, 0.878, 0.914), saturate(h / 0.087));
+    c = lerp(c, float3(0.569, 0.769, 0.886), saturate((h - 0.087) / 0.173));
+    c = lerp(c, float3(0.404, 0.627, 0.839), saturate((h - 0.26) / 0.24));
+    c = lerp(c, float3(0.310, 0.490, 0.733), saturate((h - 0.5) / 0.21));
+    c = lerp(c, float3(0.235, 0.396, 0.639), saturate((h - 0.71) / 0.16));
+    c = lerp(c, float3(0.196, 0.345, 0.596), saturate((h - 0.87) / 0.13));
+    return c;
+}
+
 float3 atmos(float3 v, float3 s, float3 up)
 {
-    float h  = max(dot(v, up), 0.0);
-    float sy = dot(s, up);
-    float mu = dot(v, s);
+    float h   = saturate(dot(v, up));
+    float sy  = dot(s, up);
+    float raw = dot(v, s);
+    float mu  = saturate(raw);
 
-    float3 bR  = float3(0.042, 0.098, 0.24);
-    float  bM  = 0.05 * c4.x;
-    float3 ext = bR + bM;
+    float3 c = skyGrad(h);
 
-    float am = 1.0 / (h + 0.12);
-    float sm = 1.0 / (max(sy, 0.0) + 0.08);
+    // haze: >1 whitens the horizon, <1 deepens it
+    float w = (c4.x - 1.0) * 0.35 * exp(-h * 4.0);
+    c = lerp(c, float3(0.90, 0.92, 0.94), saturate(w));
+    c = lerp(c, c * c, saturate(-w));
 
-    float g  = 0.76;
-    float pR = 0.75 * (1.0 + mu * mu);
-    float pM = 1.5 * (1.0 - g * g) / (2.0 + g * g) * (1.0 + mu * mu)
-             / pow(1.0 + g * g - 2.0 * g * mu, 1.5);
+    // day <-> night brightness (keeps a blue cast at low sun)
+    float  dayT = saturate((sy + 0.10) / 0.35);
+    float  lum  = lerp(0.04, 1.0, dayT);
+    float3 tint = lerp(float3(0.75, 0.85, 1.20), float3(1.0, 1.0, 1.0), dayT);
+    c = c * lum * tint;
 
-    float3 sunT = exp(-ext * sm);
-    float3 fac  = 1.0 - exp(-ext * am);
-    float3 L    = c3.w * sunT * ((bR * pR + bM * pM) / ext) * fac;
+    // twilight warm band toward the sun
+    float warm = saturate((0.32 - sy) / 0.32) * saturate((sy + 0.18) / 0.18);
+    float band = exp(-h * 7.0);
+    float side = 0.35 + 0.65 * mu * mu;
+    c = lerp(c, float3(1.0, 0.52, 0.22), saturate(warm * band * side * 0.9));
+    c += float3(0.01, 0.015, 0.03) * saturate((0.1 - sy) / 0.5);
 
-    float day = saturate((sy + 0.1) / 0.2);
-    L *= day;
-    L += float3(0.02, 0.03, 0.07) * saturate((sy + 0.3) / 0.3) * fac; // twilight blue
-    L += float3(0.004, 0.006, 0.012);                                   // night floor
+    // sun glow + disc
+    float ang2 = 2.0 * (1.0 - raw);
+    float g = exp(-ang2 * 6.0) * 0.10 + exp(-ang2 * 45.0) * 0.35 + exp(-ang2 * 900.0) * 0.9;
+    float3 sc = lerp(float3(1.0, 0.60, 0.30), float3(1.0, 0.97, 0.90), saturate(sy * 3.0));
+    c += sc * (g * (c3.w / 3.0) * saturate(sy * 8.0 + 0.4));
+    float disc = smoothstep(0.99985, 0.99992, raw);
+    c = lerp(c, float3(1.0, 1.0, 0.97), disc * saturate(sy * 20.0 + 0.2));
 
-    float disc = pow(max(mu, 0.001), 40000.0) * saturate(h * 50.0);
-    L += sunT * c3.w * 4.0 * disc;
-
-    float3 c = 1.0 - exp(-L * c4.y);
-    return pow(max(c, 0.0001), 0.4545);
+    return saturate(c * c4.y);
 }
 
 float4 main(float2 uv : TEXCOORD0) : COLOR
@@ -587,7 +603,7 @@ BOOL WINAPI DllMain(HINSTANCE h, DWORD reason, LPVOID) {
         sprintf(g_ini, "%s\\skyscatter.ini", g_dir);
         char lp[MAX_PATH]; sprintf(lp, "%s\\skyscatter.log", g_dir);
         g_log = fopen(lp, "w");
-        Log("SkyScatter v0.1.4-diag loaded");
+        Log("SkyScatter v0.1.5 loaded");
     }
     return TRUE;
 }
