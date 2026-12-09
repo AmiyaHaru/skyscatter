@@ -99,7 +99,7 @@ static void LoadCfg() {
     g.zUp      = (int)F("world_up_z", 0);
     g.depthMask = (int)F("depth_mask", 1);
     g.cloudsOn = (int)F("cloud_on", 0);
-    g.enhOn = (int)F("enhance_clouds", 1);
+    g.enhOn = (int)F("enhance_clouds", 0);
     g.enhStr = F("enhance_strength", 1.0f);
     g.enhContrast = F("enhance_contrast", 1.6f);
     g.cloudWeather = (int)F("cloud_from_weather", 1);
@@ -1353,7 +1353,7 @@ BOOL WINAPI DllMain(HINSTANCE h, DWORD reason, LPVOID) {
         sprintf(g_ini, "%s\\skyscatter.ini", g_dir);
         char lp[MAX_PATH]; sprintf(lp, "%s\\skyscatter.log", g_dir);
         g_log = fopen(lp, "w");
-        Log("SkyScatter v0.6.0 loaded");
+        Log("SkyScatter v0.6.1 loaded");
     }
     return TRUE;
 }
