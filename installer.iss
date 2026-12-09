@@ -2,7 +2,7 @@
 ; Build: ISCC.exe /DMyVersion=0.1.0 installer.iss   (output in dist\)
 
 #ifndef MyVersion
-  #define MyVersion "0.3.1"
+  #define MyVersion "0.4.0"
 #endif
 
 [Setup]
@@ -24,6 +24,7 @@ UninstallDisplayName=SkyScatter for FSX
 [Files]
 Source: "skyscatter.dll"; DestDir: "{app}"; Flags: ignoreversion
 Source: "skyscatter.ini"; DestDir: "{app}"; Flags: onlyifdoesntexist uninsneveruninstall
+Source: "cloudnoise.bin"; DestDir: "{app}"; Flags: ignoreversion
 Source: "README.md"; DestDir: "{app}"; Flags: ignoreversion
 
 [UninstallDelete]

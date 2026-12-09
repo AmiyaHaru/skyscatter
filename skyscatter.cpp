@@ -60,6 +60,9 @@ struct Cfg {
     float hazeMax = 0.9f;     // max haze opacity
     float hazeMinDist = 150.f;// metres: nearer pixels (cockpit, own aircraft) get no haze
     float hazeZ0 = 0.f;       // >0 overrides the auto-computed depth plane
+    int   cloudsOn = 1;       // own volumetric clouds (replace the game's)
+    float cloudBase = 1800.f, cloudTop = 3300.f;   // metres MSL
+    float cloudCov = 0.5f, cloudErode = 0.4f, cloudSigma = 0.0105f, cloudBright = 1.0f, cloudSun = 2.3f;
     int   depthMask = 1;      // 1 = only draw where the game's depth buffer is empty (sky)
 } g;
 
@@ -68,6 +71,8 @@ static volatile bool g_haveSun;
 static volatile float g_calcEl = 25.f, g_calcAz = 90.f;
 static volatile float g_planeHdg, g_camHdg;
 static volatile float g_altAGL = 1500.f, g_vis = 40000.f;
+static volatile double g_posE, g_posN, g_altMSL = 1000.0;
+static volatile bool g_havePos;
 
 static float F(const char* k, float def) {
     char b[64], d[64]; sprintf(d, "%g", def);
@@ -85,6 +90,14 @@ static void LoadCfg() {
     g.mask     = (int)F("mask_mode", 2);
     g.zUp      = (int)F("world_up_z", 0);
     g.depthMask = (int)F("depth_mask", 1);
+    g.cloudsOn = (int)F("cloud_on", 1);
+    g.cloudBase = F("cloud_base_m", 1800.f);
+    g.cloudTop  = F("cloud_top_m", 3300.f);
+    g.cloudCov  = F("cloud_coverage", 0.5f);
+    g.cloudErode = F("cloud_erode", 0.4f);
+    g.cloudSigma = F("cloud_density", 0.0105f);
+    g.cloudBright = F("cloud_brightness", 1.0f);
+    g.cloudSun  = F("cloud_sun_light", 2.3f);
     g.hazeOn   = (int)F("haze_on", 1);
     g.hazeStrength = F("haze_strength", 1.f);
     g.hazeDensity  = F("haze_density", 0.8f);
@@ -139,6 +152,11 @@ float4 c3 : register(c3); // sunDir.xyz, sunIntensity
 float4 c4 : register(c4); // haze, exposure, -, maskMode
 float4 c5 : register(c5); // worldUp.xyz
 float4 c6 : register(c6); // altAGL(m), beta(1/m), hazeMax, hazeStrength
+float4 c7  : register(c7);   // cloud: camX, camAltMSL, camZ
+float4 c8  : register(c8);   // cloud: base, top, coverage, erode
+float4 c9  : register(c9);   // cloud: sigma, sunIntensity, ambient, brightness
+float4 c10 : register(c10);  // cloud: 1/Lshape, 1/Ldetail, 1/Lcoverage
+float4 c11 : register(c11);  // ownClouds flag, cloudRT width, height
 
 float3 skyGrad(float h)
 {
@@ -193,6 +211,8 @@ float3 atmos(float3 v, float3 s, float3 up, float sunAmt)
 )HLSL";
 
 static const char* kSkyMain = R"HLSL(
+sampler2D cloudTex : register(s2);
+
 float4 main(float2 uv : TEXCOORD0) : COLOR
 {
     float4 sc = tex2D(scene, uv);
@@ -208,9 +228,12 @@ float4 main(float2 uv : TEXCOORD0) : COLOR
     float mH = lerp(1.0, hor,  step(0.5, c4.w) * (1.0 - c4.z));
     float mB = lerp(1.0, blue, step(1.5, c4.w));
     float nearH = (1.0 - smoothstep(0.0, 0.07, up)) * c4.z;   // near the horizon replace fully (no seam)
-    float m  = c2.w * mH * max(mB, nearH);
+    float mBase = c2.w * mH * max(mB, nearH);
+    float m = lerp(mBase, mH, c11.x);   // own clouds: replace the game's sky and clouds completely
 
     float3 a = atmos(v, normalize(c3.xyz), c5.xyz, 1.0);
+    float4 cld = tex2D(cloudTex, uv);
+    a = lerp(a, cld.rgb, cld.a * c11.x);
     return float4(lerp(sc.rgb, a, m), 1.0);
 }
 )HLSL";
@@ -236,9 +259,124 @@ float4 main(float2 uv : TEXCOORD0) : COLOR
 }
 )HLSL";
 
+static const char* kCloudMain = R"HLSL(
+sampler3D noiseTex : register(s1);
+
+float4 NS(float3 p, float invL)
+{
+    return tex3Dlod(noiseTex, float4(p * invL, 0.0));
+}
+
+float cloudD(float3 p, float detail)
+{
+    float h     = saturate((p.y - c8.x) / (c8.y - c8.x));
+    float cov2  = NS(float3(p.x, 9000.0, p.z), c10.z).r;
+    float hf    = 0.30 + 0.70 * saturate((cov2 - 0.35) / 0.5);
+    float grad  = saturate(h / 0.08) * (1.0 - saturate((h - hf * 0.45) / (hf * 0.55)));
+    float shape = NS(p, c10.x).r;
+    float lc    = saturate(c8.z * (0.55 + 0.9 * cov2));
+    float thr   = 0.96 - 0.32 * lc;
+    float d     = saturate((shape - thr) / (1.0 - thr)) * grad;
+    if (detail > 0.5 && d > 0.0)
+    {
+        float dt = 0.5 * NS(p, c10.y).g + 0.3 * NS(p, c10.y * 2.0).b + 0.2 * NS(p, c10.y * 4.0).a;
+        d = saturate((d - dt * c8.w * (1.0 - 0.5 * h)) / (1.0 - c8.w));
+    }
+    return d;
+}
+
+float hgp(float c, float g)
+{
+    return (1.0 - g * g) / (4.0 * 3.14159 * pow(1.0 + g * g - 2.0 * g * c, 1.5));
+}
+
+float4 main(float2 uv : TEXCOORD0) : COLOR
+{
+    float2 n  = float2(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0);
+    float3 v  = normalize(c0.xyz + n.x * c0.w * c1.xyz + n.y * c1.w * c2.xyz);
+    float3 s  = normalize(c3.xyz);
+    float3 up = c5.xyz;
+    float  vy = v.y;
+    if (abs(vy) < 0.012) return float4(0.0, 0.0, 0.0, 0.0);
+
+    float alt = c7.y;
+    float ta  = (c8.x - alt) / vy;
+    float tb  = (c8.y - alt) / vy;
+    float t0  = max(min(ta, tb), 0.0);
+    float t1  = max(ta, tb);
+    if (t1 <= 0.0) return float4(0.0, 0.0, 0.0, 0.0);
+    t1 = min(t1, t0 + 14000.0);
+    float dt  = (t1 - t0) / 20.0;
+
+    float3 cam = float3(c7.x, alt, c7.z);
+    float jit  = frac(sin(dot(uv * c11.yz, float2(12.9898, 78.233))) * 43758.5453);
+    float mu   = dot(v, s);
+    float sigma = c9.x;
+    float3 sunCol = float3(1.0, 0.95, 0.86) * c9.y;
+
+    float  T   = 1.0;
+    float3 col = float3(0.0, 0.0, 0.0);
+
+    [loop]
+    for (int i = 0; i < 20; i++)
+    {
+        float  t = t0 + (float(i) + jit) * dt;
+        float3 p = cam + v * t;
+        float  d = cloudD(p, 0.0);
+        if (d > 0.003)
+        {
+            d = cloudD(p, 1.0);
+            if (d > 0.003)
+            {
+                float tau = 0.0;
+                tau += cloudD(p + s * 90.0,  0.0) * 90.0  * 0.5;
+                tau += cloudD(p + s * 250.0, 0.0) * 250.0 * 0.5;
+                tau += cloudD(p + s * 520.0, 0.0) * 520.0 * 0.5;
+                tau += cloudD(p + s * 900.0, 0.0) * 900.0 * 0.5;
+
+                float Ls = 0.0;
+                float aO = 1.0;
+                float bO = 1.0;
+                float cO = 1.0;
+                [unroll]
+                for (int o = 0; o < 3; o++)
+                {
+                    float ph = 0.5 * hgp(mu * cO, 0.55 * cO + 0.001) + 0.5 * hgp(mu * cO, -0.2 * cO);
+                    Ls += bO * exp(-tau * sigma * aO) * ph;
+                    aO *= 0.55;
+                    bO *= 0.5;
+                    cO *= 0.5;
+                }
+                Ls *= 4.0 * 3.14159 * 0.42;
+
+                float  h      = saturate((p.y - c8.x) / (c8.y - c8.x));
+                float  powder = 1.0 - exp(-d * sigma * dt * 2.0);
+                float3 amb    = lerp(float3(0.34, 0.42, 0.58), float3(0.66, 0.78, 1.0), h) * c9.z;
+                float3 S      = sunCol * (Ls * (0.55 + 0.9 * powder)) + amb;
+                float  ext    = exp(-d * sigma * dt);
+                col += T * (1.0 - ext) * S;
+                T   *= ext;
+                if (T < 0.02) break;
+            }
+        }
+    }
+
+    float alpha = 1.0 - T;
+    if (alpha < 0.002) return float4(0.0, 0.0, 0.0, 0.0);
+    float3 cl = saturate(col / max(alpha, 0.0001)) * c9.w;
+
+    float3 hv = normalize(float3(v.x, 0.02, v.z));
+    float3 hz = atmos(hv, s, up, 0.25);
+    float fade = exp(-t0 / 45000.0);
+    cl = lerp(hz, cl, fade);
+    return float4(saturate(cl), alpha);
+}
+)HLSL";
+
 static ID3DXBuffer* g_psBuf;
 static ID3DXBuffer* g_psBuf2;
-static ID3DXBuffer* CompileSrc(const char* mainSrc, const char* tag) {
+static ID3DXBuffer* g_psBuf3;
+static ID3DXBuffer* CompileSrc(const char* mainSrc, const char* tag, const char* target) {
     size_t la = strlen(kCommon), lb = strlen(mainSrc);
     char* src = (char*)malloc(la + lb + 1);
     memcpy(src, kCommon, la);
@@ -253,7 +391,7 @@ static ID3DXBuffer* CompileSrc(const char* mainSrc, const char* tag) {
         if (!fn) continue;
         tried = true;
         ID3DXBuffer *code = 0, *err = 0;
-        HRESULT hr = fn(src, (UINT)(la + lb), 0, 0, "main", "ps_2_b", 0, &code, &err, 0);
+        HRESULT hr = fn(src, (UINT)(la + lb), 0, 0, "main", target, 0, &code, &err, 0);
         if (SUCCEEDED(hr) && code) { Log("shader '%s' compiled with %s", tag, n); result = code; }
         else if (err) { Log("shader '%s' error (%s): %s", tag, n, (const char*)err->GetBufferPointer()); }
         if (err) err->Release();
@@ -269,6 +407,11 @@ static IDirect3DTexture9*     rTex;
 static IDirect3DSurface9*     rTexSurf;
 static IDirect3DPixelShader9* rPS;
 static IDirect3DPixelShader9* rPS2;
+static IDirect3DPixelShader9* rPS3;
+static IDirect3DVolumeTexture9* rVol;
+static IDirect3DTexture9*     rCloudTex;
+static IDirect3DSurface9*     rCloudSurf;
+static UINT rCloudW, rCloudH;
 static IDirect3DStateBlock9*  rSB;
 static UINT rW, rH;
 static bool g_failed;
@@ -276,16 +419,47 @@ static bool g_failed;
 #define REL(p) do { if (p) { (p)->Release(); (p) = 0; } } while (0)
 
 static void ReleaseRes() {
-    REL(rSB); REL(rPS); REL(rPS2); REL(rTexSurf); REL(rTex);
+    REL(rSB); REL(rPS); REL(rPS2); REL(rPS3); REL(rVol); REL(rCloudSurf); REL(rCloudTex); REL(rTexSurf); REL(rTex);
     rdev = 0; rW = rH = 0;
 }
+static IDirect3DVolumeTexture9* MakeNoiseVolume(IDirect3DDevice9* d) {
+    char path[MAX_PATH]; sprintf(path, "%s\\cloudnoise.bin", g_dir);
+    FILE* f = fopen(path, "rb");
+    if (!f) { Log("cloudnoise.bin not found: %s", path); return 0; }
+    const int N = 64; const size_t sz = (size_t)N * N * N * 4;
+    BYTE* buf = (BYTE*)malloc(sz);
+    size_t rd = buf ? fread(buf, 1, sz, f) : 0;
+    fclose(f);
+    if (rd != sz) { Log("cloudnoise.bin wrong size (%u of %u)", (unsigned)rd, (unsigned)sz); free(buf); return 0; }
+    IDirect3DVolumeTexture9* vt = 0;
+    HRESULT hr = d->CreateVolumeTexture(N, N, N, 1, 0, D3DFMT_A8R8G8B8, D3DPOOL_MANAGED, &vt, 0);
+    if (FAILED(hr) || !vt) { Log("CreateVolumeTexture failed 0x%08x", (unsigned)hr); free(buf); return 0; }
+    D3DLOCKED_BOX lb;
+    if (FAILED(vt->LockBox(0, &lb, 0, 0))) { Log("LockBox failed"); vt->Release(); free(buf); return 0; }
+    for (int z = 0; z < N; z++)
+        for (int y = 0; y < N; y++) {
+            BYTE* row = (BYTE*)lb.pBits + (size_t)z * lb.SlicePitch + (size_t)y * lb.RowPitch;
+            const BYTE* src = buf + (((size_t)z * N + y) * N) * 4;
+            for (int x = 0; x < N; x++) {          // file RGBA -> D3DFMT_A8R8G8B8 bytes (B,G,R,A)
+                row[x * 4 + 0] = src[x * 4 + 2];
+                row[x * 4 + 1] = src[x * 4 + 1];
+                row[x * 4 + 2] = src[x * 4 + 0];
+                row[x * 4 + 3] = src[x * 4 + 3];
+            }
+        }
+    vt->UnlockBox(0);
+    free(buf);
+    Log("cloud noise volume loaded (%s)", path);
+    return vt;
+}
+
 static bool CreateRes(IDirect3DDevice9* d, const D3DSURFACE_DESC& bd) {
     HRESULT hr = d->CreateTexture(bd.Width, bd.Height, 1, D3DUSAGE_RENDERTARGET, bd.Format,
                                   D3DPOOL_DEFAULT, &rTex, 0);
     if (FAILED(hr)) { Log("CreateTexture failed 0x%08x fmt=%d", (unsigned)hr, (int)bd.Format); ReleaseRes(); return false; }
     rTex->GetSurfaceLevel(0, &rTexSurf);
-    if (!g_psBuf)  g_psBuf  = CompileSrc(kSkyMain, "sky");
-    if (!g_psBuf2) g_psBuf2 = CompileSrc(kHazeMain, "haze");
+    if (!g_psBuf)  g_psBuf  = CompileSrc(kSkyMain, "sky", "ps_2_b");
+    if (!g_psBuf2) g_psBuf2 = CompileSrc(kHazeMain, "haze", "ps_2_b");
     if (!g_psBuf) { ReleaseRes(); return false; }
     hr = d->CreatePixelShader((const DWORD*)g_psBuf->GetBufferPointer(), &rPS);
     if (FAILED(hr)) { Log("CreatePixelShader failed 0x%08x", (unsigned)hr); ReleaseRes(); return false; }
@@ -293,6 +467,17 @@ static bool CreateRes(IDirect3DDevice9* d, const D3DSURFACE_DESC& bd) {
         hr = d->CreatePixelShader((const DWORD*)g_psBuf2->GetBufferPointer(), &rPS2);
         if (FAILED(hr)) { Log("CreatePixelShader(haze) failed 0x%08x", (unsigned)hr); rPS2 = 0; }
     }
+    // --- clouds: half-res render target, noise volume, ps_3_0 raymarcher ---
+    if (!g_psBuf3) g_psBuf3 = CompileSrc(kCloudMain, "cloud", "ps_3_0");
+    if (g_psBuf3) {
+        hr = d->CreatePixelShader((const DWORD*)g_psBuf3->GetBufferPointer(), &rPS3);
+        if (FAILED(hr)) { Log("CreatePixelShader(cloud) failed 0x%08x (GPU without ps_3_0?)", (unsigned)hr); rPS3 = 0; }
+    }
+    rCloudW = bd.Width / 2; rCloudH = bd.Height / 2;
+    hr = d->CreateTexture(rCloudW, rCloudH, 1, D3DUSAGE_RENDERTARGET, D3DFMT_A8R8G8B8, D3DPOOL_DEFAULT, &rCloudTex, 0);
+    if (SUCCEEDED(hr) && rCloudTex) rCloudTex->GetSurfaceLevel(0, &rCloudSurf);
+    else Log("cloud render target failed 0x%08x", (unsigned)hr);
+    rVol = MakeNoiseVolume(d);
     hr = d->CreateStateBlock(D3DSBT_ALL, &rSB);
     if (FAILED(hr)) { Log("CreateStateBlock failed 0x%08x", (unsigned)hr); ReleaseRes(); return false; }
     rdev = d; rW = bd.Width; rH = bd.Height;
@@ -316,8 +501,9 @@ static bool Edge(int vk) {
 }
 // Ctrl+Shift + F10 toggle | F11 mask mode | F12 dump to log | arrows sun | PgUp/PgDn strength
 static void Hotkeys() {
-    bool e7 = Edge(VK_F7), e8 = Edge(VK_F8), eHome = Edge(VK_HOME), e9 = Edge(VK_F9), e10 = Edge(VK_F10), e11 = Edge(VK_F11), e12 = Edge(VK_F12);
+    bool e6 = Edge(VK_F6), e7 = Edge(VK_F7), e8 = Edge(VK_F8), eHome = Edge(VK_HOME), e9 = Edge(VK_F9), e10 = Edge(VK_F10), e11 = Edge(VK_F11), e12 = Edge(VK_F12);
     if (!(Down(VK_CONTROL) && Down(VK_SHIFT))) return;
+    if (e6) g.cloudsOn = !g.cloudsOn;
     if (e7) g.hazeOn = !g.hazeOn;
     if (e8) g.autoSun = !g.autoSun;
     if (eHome) {  // look straight ahead in the cockpit, then press: aligns world azimuth to true heading
@@ -407,7 +593,62 @@ static void DrawOverlay(IDirect3DDevice9* d) {
         }
     }
 
+    // cloud shader constants (registers c7..c11)
+    bool doClouds = g.cloudsOn && !g.zUp && rPS3 && rCloudSurf && rCloudTex && rVol && g_havePos;
+    float K2[5][4] = { {0,0,0,0}, {0,0,0,0}, {0,0,0,0}, {0,0,0,0}, {0,0,0,0} };
+    if (doClouds) {
+        double psi = (g.autoSun && g_haveSun) ? (double)g.azOff * 0.0174532925 : 0.0;
+        double wx = g_posE * cos(psi) + g_posN * sin(psi), wz = g_posN * cos(psi) - g_posE * sin(psi);
+        const double PER = 48000.0;
+        wx = fmod(wx, PER); if (wx < 0) wx += PER;
+        wz = fmod(wz, PER); if (wz < 0) wz += PER;
+        K2[0][0] = (float)wx; K2[0][1] = (float)g_altMSL; K2[0][2] = (float)wz;
+        K2[1][0] = g.cloudBase; K2[1][1] = g.cloudTop; K2[1][2] = g.cloudCov; K2[1][3] = g.cloudErode;
+        K2[2][0] = g.cloudSigma; K2[2][1] = g.cloudSun; K2[2][2] = 0.9f; K2[2][3] = g.cloudBright;
+        K2[3][0] = 1.f / 16000.f; K2[3][1] = 1.f / 3200.f; K2[3][2] = 1.f / 48000.f;
+        K2[4][0] = 1.0f; K2[4][1] = (float)rCloudW; K2[4][2] = (float)rCloudH;
+    }
+
     if (SUCCEEDED(d->StretchRect(bb, 0, rTexSurf, 0, D3DTEXF_NONE))) {
+        if (doClouds) {   // ---- pass 1: raymarch clouds at half resolution ----
+            d->SetDepthStencilSurface(0);               // RT is smaller / possibly non-MSAA: no depth here
+            d->SetRenderTarget(0, rCloudSurf);
+            D3DVIEWPORT9 cvp = { 0, 0, rCloudW, rCloudH, 0.f, 1.f };
+            d->SetViewport(&cvp);
+            d->SetRenderState(D3DRS_ZENABLE, FALSE);
+            d->SetRenderState(D3DRS_ZWRITEENABLE, FALSE);
+            d->SetRenderState(D3DRS_ALPHABLENDENABLE, FALSE);
+            d->SetRenderState(D3DRS_ALPHATESTENABLE, FALSE);
+            d->SetRenderState(D3DRS_CULLMODE, D3DCULL_NONE);
+            d->SetRenderState(D3DRS_STENCILENABLE, FALSE);
+            d->SetRenderState(D3DRS_FOGENABLE, FALSE);
+            d->SetRenderState(D3DRS_SCISSORTESTENABLE, FALSE);
+            d->SetRenderState(D3DRS_COLORWRITEENABLE, 0xF);
+            d->SetRenderState(D3DRS_SRGBWRITEENABLE, FALSE);
+            d->Clear(0, 0, D3DCLEAR_TARGET, 0x00000000, 1.0f, 0);
+            d->SetSamplerState(1, D3DSAMP_MINFILTER, D3DTEXF_LINEAR);
+            d->SetSamplerState(1, D3DSAMP_MAGFILTER, D3DTEXF_LINEAR);
+            d->SetSamplerState(1, D3DSAMP_MIPFILTER, D3DTEXF_NONE);
+            d->SetSamplerState(1, D3DSAMP_ADDRESSU, D3DTADDRESS_WRAP);
+            d->SetSamplerState(1, D3DSAMP_ADDRESSV, D3DTADDRESS_WRAP);
+            d->SetSamplerState(1, D3DSAMP_ADDRESSW, D3DTADDRESS_WRAP);
+            d->SetSamplerState(1, D3DSAMP_SRGBTEXTURE, FALSE);
+            d->SetTexture(0, 0);
+            d->SetTexture(1, rVol);
+            d->SetVertexShader(0);
+            d->SetPixelShader(rPS3);
+            d->SetPixelShaderConstantF(0, &K[0][0], 7);
+            d->SetPixelShaderConstantF(7, &K2[0][0], 5);
+            d->SetFVF(D3DFVF_XYZRHW | D3DFVF_TEX1);
+            float cw = (float)rCloudW, ch = (float)rCloudH;
+            Vtx cq[4] = {
+                { -0.5f, -0.5f, 0.f, 1.f, 0.f, 0.f }, { cw - 0.5f, -0.5f, 0.f, 1.f, 1.f, 0.f },
+                { -0.5f, ch - 0.5f, 0.f, 1.f, 0.f, 1.f }, { cw - 0.5f, ch - 0.5f, 0.f, 1.f, 1.f, 1.f },
+            };
+            d->DrawPrimitiveUP(D3DPT_TRIANGLESTRIP, 2, cq, sizeof(Vtx));
+            d->SetTexture(1, 0);
+            d->SetDepthStencilSurface(oldDS);
+        }
         d->SetRenderTarget(0, bb);
         D3DVIEWPORT9 vp = { 0, 0, bd.Width, bd.Height, 0.f, 1.f };
         d->SetViewport(&vp);
@@ -431,9 +672,17 @@ static void DrawOverlay(IDirect3DDevice9* d) {
         d->SetSamplerState(0, D3DSAMP_SRGBTEXTURE, FALSE);
 
         d->SetTexture(0, rTex);
+        d->SetTexture(2, doClouds ? (IDirect3DBaseTexture9*)rCloudTex : 0);
+        d->SetSamplerState(2, D3DSAMP_MINFILTER, D3DTEXF_LINEAR);
+        d->SetSamplerState(2, D3DSAMP_MAGFILTER, D3DTEXF_LINEAR);
+        d->SetSamplerState(2, D3DSAMP_MIPFILTER, D3DTEXF_NONE);
+        d->SetSamplerState(2, D3DSAMP_ADDRESSU, D3DTADDRESS_CLAMP);
+        d->SetSamplerState(2, D3DSAMP_ADDRESSV, D3DTADDRESS_CLAMP);
+        d->SetSamplerState(2, D3DSAMP_SRGBTEXTURE, FALSE);
         d->SetVertexShader(0);
         d->SetPixelShader(rPS);
         d->SetPixelShaderConstantF(0, &K[0][0], 7);
+        d->SetPixelShaderConstantF(7, &K2[0][0], 5);
         d->SetFVF(D3DFVF_XYZRHW | D3DFVF_TEX1);
 
         float w = (float)bd.Width, h = (float)bd.Height;
@@ -707,6 +956,11 @@ static DWORD WINAPI SimThread(LPVOID) {
             pAdd(h, 2, "AMBIENT VISIBILITY", "meters", 4, 0.0f, 0xFFFFFFFF);
             r = pReq(h, 2, 2, 0, 4, 0, 0, 0, 0);
             Log("SimConnect haze request -> 0x%08x", (unsigned)r);
+            pAdd(h, 3, "PLANE LATITUDE", "degrees", 4, 0.0f, 0xFFFFFFFF);
+            pAdd(h, 3, "PLANE LONGITUDE", "degrees", 4, 0.0f, 0xFFFFFFFF);
+            pAdd(h, 3, "PLANE ALTITUDE", "meters", 4, 0.0f, 0xFFFFFFFF);
+            r = pReq(h, 3, 3, 0, 2 /*VISUAL_FRAME*/, 0, 0, 0, 0);
+            Log("SimConnect position request -> 0x%08x", (unsigned)r);
         }
         void* pd = 0; DWORD cb = 0;
         int got = 0;
@@ -730,6 +984,14 @@ static DWORD WINAPI SimThread(LPVOID) {
                 if (v[1] > 100.0) g_vis = (float)v[1];
                 static int hl = 0;
                 if (hl++ % 10 == 0) Log("haze inputs: altAGL=%.0f m  visibility=%.0f m", v[0], v[1]);
+            } else if (id == 8 && hd[3] == 3 && hd[0] >= 40 + 24) {
+                double v[3]; memcpy(v, (BYTE*)pd + 40, sizeof(v));
+                static bool have0 = false; static double lat0, lon0;
+                if (!have0) { have0 = true; lat0 = v[0]; lon0 = v[1]; Log("position origin lat=%.5f lon=%.5f", lat0, lon0); }
+                g_posE = (v[1] - lon0) * 111320.0 * cos(lat0 * 0.0174532925);
+                g_posN = (v[0] - lat0) * 110574.0;
+                g_altMSL = v[2];
+                g_havePos = true;
             } else if (id == 1) {
                 Log("SimConnect exception id=%lu", (unsigned long)hd[3]);
             } else if (id == 3) {
@@ -739,7 +1001,7 @@ static DWORD WINAPI SimThread(LPVOID) {
                 break;
             }
         }
-        Sleep(got ? 20 : 200);
+        Sleep(got ? 4 : 100);
     }
     return 0;
 }
@@ -837,7 +1099,7 @@ BOOL WINAPI DllMain(HINSTANCE h, DWORD reason, LPVOID) {
         sprintf(g_ini, "%s\\skyscatter.ini", g_dir);
         char lp[MAX_PATH]; sprintf(lp, "%s\\skyscatter.log", g_dir);
         g_log = fopen(lp, "w");
-        Log("SkyScatter v0.3.1 loaded");
+        Log("SkyScatter v0.4.0 loaded");
     }
     return TRUE;
 }

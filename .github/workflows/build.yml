@@ -25,10 +25,11 @@ jobs:
         run: |
           $src = Get-Content skyscatter.cpp -Raw
           $m = [regex]::Matches($src, '(?s)R"HLSL\((.*?)\)HLSL"')
-          if ($m.Count -ne 3) { throw "expected 3 shader strings (common, sky, haze), got $($m.Count)" }
+          if ($m.Count -ne 4) { throw "expected 4 shader strings (common, sky, haze, cloud), got $($m.Count)" }
           $common = $m[0].Groups[1].Value
           Set-Content -Path sky.hlsl  -Value ($common + $m[1].Groups[1].Value) -Encoding ascii
           Set-Content -Path haze.hlsl -Value ($common + $m[2].Groups[1].Value) -Encoding ascii
+          Set-Content -Path cloud.hlsl -Value ($common + $m[3].Groups[1].Value) -Encoding ascii
           $fxc = (Get-Command fxc.exe -ErrorAction SilentlyContinue).Source
           if (-not $fxc) {
             $fxc = Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\bin" -Recurse -Filter fxc.exe |
@@ -39,13 +40,15 @@ jobs:
             & $fxc /nologo /T ps_2_b /E main /Fo "$n.cso" "$n.hlsl"
             if ($LASTEXITCODE -ne 0) { exit 1 }
           }
+          & $fxc /nologo /T ps_3_0 /E main /Fo cloud.cso cloud.hlsl
+          if ($LASTEXITCODE -ne 0) { exit 1 }
       - name: Verify 32-bit
         shell: cmd
         run: dumpbin /headers skyscatter.dll | findstr /C:"machine"
       - name: Build installer
         shell: pwsh
         run: |
-          $v = "0.3.1"
+          $v = "0.4.0"
           if ($env:GITHUB_REF -like "refs/tags/v*") { $v = $env:GITHUB_REF_NAME.TrimStart("v") }
           $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
           if (-not (Test-Path $iscc)) { choco install innosetup -y --no-progress }
@@ -55,7 +58,7 @@ jobs:
         shell: pwsh
         run: |
           New-Item -ItemType Directory SkyScatter | Out-Null
-          Copy-Item skyscatter.dll,skyscatter.ini,README.md SkyScatter/
+          Copy-Item skyscatter.dll,skyscatter.ini,cloudnoise.bin,README.md SkyScatter/
       - uses: actions/upload-artifact@v4
         with:
           name: SkyScatter-Installer
