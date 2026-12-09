@@ -684,6 +684,7 @@ static void Hotkeys() {
 // ---- overlay ----
 struct Vtx { float x, y, z, rhw, u, v; };
 
+static IDirect3DSurface9* g_bbPtr;
 static void DrawOverlay(IDirect3DDevice9* d) {
     Hotkeys();
     if (!g.enabled || g_failed || !g_haveView || !g_havePersp) return;
@@ -945,7 +946,6 @@ static void DiagFrame(IDirect3DDevice9* d) {
 // the first screen-space (XYZRHW) draw into the backbuffer after the 3D scene triggers it.
 static volatile LONG g_frame, g_ovFrame = -1, g_mainDraws;
 static bool g_inOv, g_onMain;
-static IDirect3DSurface9* g_bbPtr;
 static void RunOverlay(IDirect3DDevice9* d, const char* how) {
     g_inOv = true; DrawOverlay(d); g_inOv = false; g_ovFrame = g_frame;
     static int nl = 0; if (nl++ < 6) Log("overlay run via %s (frame %ld, main draws %ld)", how, g_frame, g_mainDraws);
