@@ -43,7 +43,7 @@ static void Log(const char* f, ...) {
 
 struct Cfg {
     int   enabled = 1;
-    float strength = 0.9f;   // 0..1 blend of computed sky over sky pixels
+    float strength = 1.0f;   // 0..1 blend of computed sky over sky pixels
     float sunElev = 25.f;     // degrees above horizon (manual for now)
     float sunAzim = 90.f;     // degrees, 0 = world north axis, clockwise
     float haze = 1.f;         // aerosol amount
@@ -89,7 +89,7 @@ static float F(const char* k, float def) {
 }
 static void LoadCfg() {
     g.enabled  = (int)F("enabled", 1);
-    g.strength = F("strength", 0.9f);
+    g.strength = F("strength", 1.0f);
     g.sunElev  = F("sun_elev", 25.f);
     g.sunAzim  = F("sun_azim", 90.f);
     g.haze     = F("haze", 1.f);
@@ -99,9 +99,9 @@ static void LoadCfg() {
     g.zUp      = (int)F("world_up_z", 0);
     g.depthMask = (int)F("depth_mask", 1);
     g.cloudsOn = (int)F("cloud_on", 0);
-    g.enhOn = (int)F("enhance_clouds", 0);
-    g.enhStr = F("enhance_strength", 1.0f);
-    g.enhContrast = F("enhance_contrast", 1.6f);
+    g.enhOn = (int)F("enhance_clouds", 1);
+    g.enhStr = F("enhance_strength", 0.7f);
+    g.enhContrast = F("enhance_contrast", 1.2f);
     g.cloudWeather = (int)F("cloud_from_weather", 1);
     g.cloudTerrain = (int)F("cloud_over_terrain", 1);
     g.cloudBase = F("cloud_base_m", 1800.f);
@@ -192,13 +192,13 @@ float4 sampleCloud(float2 uv)
 
 float3 skyGrad(float h)
 {
-    float3 c = float3(0.882, 0.910, 0.925);
-    c = lerp(c, float3(0.824, 0.878, 0.914), saturate(h / 0.087));
-    c = lerp(c, float3(0.569, 0.769, 0.886), saturate((h - 0.087) / 0.173));
-    c = lerp(c, float3(0.404, 0.627, 0.839), saturate((h - 0.26) / 0.24));
-    c = lerp(c, float3(0.310, 0.490, 0.733), saturate((h - 0.5) / 0.21));
-    c = lerp(c, float3(0.235, 0.396, 0.639), saturate((h - 0.71) / 0.16));
-    c = lerp(c, float3(0.196, 0.345, 0.596), saturate((h - 0.87) / 0.13));
+    float3 c = float3(0.84, 0.90, 0.96);
+    c = lerp(c, float3(0.66, 0.82, 0.96), saturate(h / 0.087));
+    c = lerp(c, float3(0.42, 0.67, 0.94), saturate((h - 0.087) / 0.173));
+    c = lerp(c, float3(0.28, 0.54, 0.89), saturate((h - 0.26) / 0.24));
+    c = lerp(c, float3(0.20, 0.44, 0.82), saturate((h - 0.5) / 0.21));
+    c = lerp(c, float3(0.15, 0.36, 0.75), saturate((h - 0.71) / 0.16));
+    c = lerp(c, float3(0.12, 0.31, 0.70), saturate((h - 0.87) / 0.13));
     return c;
 }
 
@@ -279,6 +279,11 @@ float4 main(float2 uv : TEXCOORD0) : COLOR
     // flat-earth distance to the ground along this ray; rays at/above the horizon -> very far
     float d   = c6.x / (max(-vy, 0.0) + 0.0015);
     float amt = min(1.0 - exp(-d * c6.y), c6.z) * c6.w;
+    float3 sc0 = tex2D(scene, uv).rgb;
+    float mn0 = min(sc0.r, min(sc0.g, sc0.b));
+    float sat0 = (max(sc0.r, max(sc0.g, sc0.b)) - mn0) / max(max(sc0.r, max(sc0.g, sc0.b)), 0.001);
+    float cmask = saturate((mn0 - 0.45) / 0.25) * (1.0 - saturate((sat0 - 0.12) / 0.2));
+    amt *= 1.0 - 0.9 * cmask;           // haze does not grey out the clouds
 
     // haze colour = sky colour just above the horizon, same azimuth (+ forward scatter toward the sun)
     float3 hz = v - up * vy;
@@ -1353,7 +1358,7 @@ BOOL WINAPI DllMain(HINSTANCE h, DWORD reason, LPVOID) {
         sprintf(g_ini, "%s\\skyscatter.ini", g_dir);
         char lp[MAX_PATH]; sprintf(lp, "%s\\skyscatter.log", g_dir);
         g_log = fopen(lp, "w");
-        Log("SkyScatter v0.6.2 loaded");
+        Log("SkyScatter v0.6.3 loaded");
     }
     return TRUE;
 }
