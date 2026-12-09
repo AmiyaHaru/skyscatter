@@ -60,6 +60,8 @@ struct Cfg {
     float hazeMax = 0.9f;     // max haze opacity
     float hazeMinDist = 150.f;// metres: nearer pixels (cockpit, own aircraft) get no haze
     float hazeZ0 = 0.f;       // >0 overrides the auto-computed depth plane
+    int   cloudWeather = 1;   // layers from the sim's METAR (SimConnect); 0 = use cloud_base/top/coverage below
+    int   cloudTerrain = 1;   // also draw clouds over terrain (seen from above)
     int   cloudsOn = 1;       // own volumetric clouds (replace the game's)
     float cloudBase = 1800.f, cloudTop = 3300.f;   // metres MSL
     float cloudCov = 0.5f, cloudErode = 0.4f, cloudSigma = 0.0105f, cloudBright = 1.0f, cloudSun = 2.3f;
@@ -73,6 +75,10 @@ static volatile float g_planeHdg, g_camHdg;
 static volatile float g_altAGL = 1500.f, g_vis = 40000.f;
 static volatile double g_posE, g_posN, g_altMSL = 1000.0;
 static volatile bool g_havePos;
+static volatile double g_lat, g_lon;
+struct WxLayer { float base, top, cov, erode, stretch, sScale; };
+static WxLayer g_wx[2];
+static volatile int g_nwx = -1;     // -1 unknown (use ini), 0 clear sky, 1..2 layers
 
 static float F(const char* k, float def) {
     char b[64], d[64]; sprintf(d, "%g", def);
@@ -91,6 +97,8 @@ static void LoadCfg() {
     g.zUp      = (int)F("world_up_z", 0);
     g.depthMask = (int)F("depth_mask", 1);
     g.cloudsOn = (int)F("cloud_on", 1);
+    g.cloudWeather = (int)F("cloud_from_weather", 1);
+    g.cloudTerrain = (int)F("cloud_over_terrain", 1);
     g.cloudBase = F("cloud_base_m", 1800.f);
     g.cloudTop  = F("cloud_top_m", 3300.f);
     g.cloudCov  = F("cloud_coverage", 0.5f);
@@ -157,6 +165,25 @@ float4 c8  : register(c8);   // cloud: base, top, coverage, erode
 float4 c9  : register(c9);   // cloud: sigma, sunIntensity, ambient, brightness
 float4 c10 : register(c10);  // cloud: 1/Lshape, 1/Ldetail, 1/Lcoverage
 float4 c11 : register(c11);  // ownClouds flag, cloudRT width, height
+float4 c12 : register(c12);  // cloud layer 2: base, top, coverage, erode
+float4 c13 : register(c13);  // stretch L1, stretch L2, sigmaScale L1, sigmaScale L2
+float4 c14 : register(c14);  // number of cloud layers
+
+sampler2D cloudTex : register(s2);
+
+// 5-tap, alpha-weighted blur of the half-res cloud target (hides dithering and the half-res blockiness)
+float4 sampleCloud(float2 uv)
+{
+    float2 tx = 0.75 / c11.yz;
+    float4 a = tex2D(cloudTex, uv);
+    float4 b = tex2D(cloudTex, uv + float2( tx.x,  tx.y));
+    float4 c = tex2D(cloudTex, uv + float2(-tx.x,  tx.y));
+    float4 d = tex2D(cloudTex, uv + float2( tx.x, -tx.y));
+    float4 e = tex2D(cloudTex, uv + float2(-tx.x, -tx.y));
+    float  w = a.a * 2.0 + b.a + c.a + d.a + e.a;
+    float3 rgb = (a.rgb * a.a * 2.0 + b.rgb * b.a + c.rgb * c.a + d.rgb * d.a + e.rgb * e.a) / max(w, 0.0001);
+    return float4(rgb, w / 6.0);
+}
 
 float3 skyGrad(float h)
 {
@@ -211,8 +238,6 @@ float3 atmos(float3 v, float3 s, float3 up, float sunAmt)
 )HLSL";
 
 static const char* kSkyMain = R"HLSL(
-sampler2D cloudTex : register(s2);
-
 float4 main(float2 uv : TEXCOORD0) : COLOR
 {
     float4 sc = tex2D(scene, uv);
@@ -232,7 +257,7 @@ float4 main(float2 uv : TEXCOORD0) : COLOR
     float m = lerp(mBase, mH, c11.x);   // own clouds: replace the game's sky and clouds completely
 
     float3 a = atmos(v, normalize(c3.xyz), c5.xyz, 1.0);
-    float4 cld = tex2D(cloudTex, uv);
+    float4 cld = sampleCloud(uv);
     a = lerp(a, cld.rgb, cld.a * c11.x);
     return float4(lerp(sc.rgb, a, m), 1.0);
 }
@@ -267,52 +292,60 @@ float4 NS(float3 p, float invL)
     return tex3Dlod(noiseTex, float4(p * invL, 0.0));
 }
 
-float cloudD(float3 p, float detail)
+// cloud coverage (0..1, as in a METAR) -> noise threshold
+float covThr(float c)
 {
-    float h     = saturate((p.y - c8.x) / (c8.y - c8.x));
-    float cov2  = NS(float3(p.x, 9000.0, p.z), c10.z).r;
-    float hf    = 0.30 + 0.70 * saturate((cov2 - 0.35) / 0.5);
-    float grad  = saturate(h / 0.08) * (1.0 - saturate((h - hf * 0.45) / (hf * 0.55)));
-    float shape = NS(p, c10.x).r;
-    float lc    = saturate(c8.z * (0.55 + 0.9 * cov2));
-    float thr   = 0.96 - 0.32 * lc;
-    float d     = saturate((shape - thr) / (1.0 - thr)) * grad;
+    float t = lerp(0.97, 0.88, saturate(c / 0.2));
+    t = lerp(t, 0.77, saturate((c - 0.2) / 0.25));
+    t = lerp(t, 0.66, saturate((c - 0.45) / 0.25));
+    t = lerp(t, 0.45, saturate((c - 0.7) / 0.3));
+    return t;
+}
+
+// L = base, top, coverage, erode ; st = horizontal stretch (thin high layers become streaky)
+float cloudD(float3 p, float4 L, float st, float detail)
+{
+    float3 q    = float3(p.x * st, p.y, p.z);
+    float  h    = saturate((p.y - L.x) / (L.y - L.x));
+    float  cov2 = NS(float3(q.x, 9000.0, q.z), c10.z).r;
+    float  hf   = 0.30 + 0.70 * saturate((cov2 - 0.35) / 0.5);
+    float  grad = saturate(h / 0.08) * (1.0 - saturate((h - hf * 0.45) / (hf * 0.55)));
+    float  shape = NS(q, c10.x).r;
+    float  cl   = saturate(L.z + (cov2 - 0.73) * 0.7);
+    float  thr  = covThr(cl);
+    float  d    = saturate((shape - thr) / (1.0 - thr)) * grad;
     if (detail > 0.5 && d > 0.0)
     {
-        float dt = 0.5 * NS(p, c10.y).g + 0.3 * NS(p, c10.y * 2.0).b + 0.2 * NS(p, c10.y * 4.0).a;
-        d = saturate((d - dt * c8.w * (1.0 - 0.5 * h)) / (1.0 - c8.w));
+        float dt = 0.5 * NS(q, c10.y).g + 0.3 * NS(q, c10.y * 2.0).b + 0.2 * NS(q, c10.y * 4.0).a;
+        d = saturate((d - dt * L.w * (1.0 - 0.5 * h)) / (1.0 - L.w));
     }
     return d;
 }
 
 float hgp(float c, float g)
 {
-    return (1.0 - g * g) / (4.0 * 3.14159 * pow(1.0 + g * g - 2.0 * g * c, 1.5));
+    return (1.0 - g * g) / (4.0 * 3.14159 * pow(max(1.0 + g * g - 2.0 * g * c, 0.0001), 1.5));
 }
 
-float4 main(float2 uv : TEXCOORD0) : COLOR
+// marches one slab; returns premultiplied colour (rgb) and coverage (a); tEnter = ray distance where it enters the slab
+float4 marchLayer(float3 cam, float3 v, float4 L, float st, float sScale, float jit,
+                  float3 s, float mu, float3 sunCol, float3 ambTop, float3 ambBot, float3 hz, out float tEnter)
 {
-    float2 n  = float2(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0);
-    float3 v  = normalize(c0.xyz + n.x * c0.w * c1.xyz + n.y * c1.w * c2.xyz);
-    float3 s  = normalize(c3.xyz);
-    float3 up = c5.xyz;
-    float  vy = v.y;
+    tEnter = 1.0e9;
+    float vy = v.y;
     if (abs(vy) < 0.012) return float4(0.0, 0.0, 0.0, 0.0);
-
-    float alt = c7.y;
-    float ta  = (c8.x - alt) / vy;
-    float tb  = (c8.y - alt) / vy;
-    float t0  = max(min(ta, tb), 0.0);
-    float t1  = max(ta, tb);
+    float ta = (L.x - cam.y) / vy;
+    float tb = (L.y - cam.y) / vy;
+    float t0 = max(min(ta, tb), 0.0);
+    float t1 = max(ta, tb);
     if (t1 <= 0.0) return float4(0.0, 0.0, 0.0, 0.0);
     t1 = min(t1, t0 + 14000.0);
-    float dt  = (t1 - t0) / 20.0;
+    tEnter = t0;
 
-    float3 cam = float3(c7.x, alt, c7.z);
-    float jit  = frac(sin(dot(uv * c11.yz, float2(12.9898, 78.233))) * 43758.5453);
-    float mu   = dot(v, s);
-    float sigma = c9.x;
-    float3 sunCol = float3(1.0, 0.95, 0.86) * c9.y;
+    float len   = t1 - t0;
+    float wq    = saturate(len / 6000.0);                  // long grazing paths: denser steps near the camera
+    float sigma = c9.x * sScale;
+    float ts    = clamp((L.y - L.x) / 1500.0, 0.35, 1.2);  // light-tap scale for thin layers
 
     float  T   = 1.0;
     float3 col = float3(0.0, 0.0, 0.0);
@@ -320,19 +353,25 @@ float4 main(float2 uv : TEXCOORD0) : COLOR
     [loop]
     for (int i = 0; i < 20; i++)
     {
-        float  t = t0 + (float(i) + jit) * dt;
-        float3 p = cam + v * t;
-        float  d = cloudD(p, 0.0);
+        float u0  = float(i) / 20.0;
+        float u1  = float(i + 1) / 20.0;
+        float f0  = lerp(u0, u0 * u0, wq);
+        float f1  = lerp(u1, u1 * u1, wq);
+        float dts = len * (f1 - f0);
+        float t   = t0 + len * f0 + dts * jit;
+        float3 p  = cam + v * t;
+
+        float d = cloudD(p, L, st, 0.0);
         if (d > 0.003)
         {
-            d = cloudD(p, 1.0);
+            d = cloudD(p, L, st, 1.0);
             if (d > 0.003)
             {
                 float tau = 0.0;
-                tau += cloudD(p + s * 90.0,  0.0) * 90.0  * 0.5;
-                tau += cloudD(p + s * 250.0, 0.0) * 250.0 * 0.5;
-                tau += cloudD(p + s * 520.0, 0.0) * 520.0 * 0.5;
-                tau += cloudD(p + s * 900.0, 0.0) * 900.0 * 0.5;
+                tau += cloudD(p + s * (90.0  * ts), L, st, 0.0) * 90.0  * ts * 0.5;
+                tau += cloudD(p + s * (250.0 * ts), L, st, 0.0) * 250.0 * ts * 0.5;
+                tau += cloudD(p + s * (520.0 * ts), L, st, 0.0) * 520.0 * ts * 0.5;
+                tau += cloudD(p + s * (900.0 * ts), L, st, 0.0) * 900.0 * ts * 0.5;
 
                 float Ls = 0.0;
                 float aO = 1.0;
@@ -349,11 +388,10 @@ float4 main(float2 uv : TEXCOORD0) : COLOR
                 }
                 Ls *= 4.0 * 3.14159 * 0.42;
 
-                float  h      = saturate((p.y - c8.x) / (c8.y - c8.x));
-                float  powder = 1.0 - exp(-d * sigma * dt * 2.0);
-                float3 amb    = lerp(float3(0.34, 0.42, 0.58), float3(0.66, 0.78, 1.0), h) * c9.z;
-                float3 S      = sunCol * (Ls * (0.55 + 0.9 * powder)) + amb;
-                float  ext    = exp(-d * sigma * dt);
+                float  h      = saturate((p.y - L.x) / (L.y - L.x));
+                float  powder = 1.0 - exp(-d * sigma * dts * 2.0);
+                float3 S      = sunCol * (Ls * (0.55 + 0.9 * powder)) + lerp(ambBot, ambTop, h);
+                float  ext    = exp(-d * sigma * dts);
                 col += T * (1.0 - ext) * S;
                 T   *= ext;
                 if (T < 0.02) break;
@@ -363,19 +401,68 @@ float4 main(float2 uv : TEXCOORD0) : COLOR
 
     float alpha = 1.0 - T;
     if (alpha < 0.002) return float4(0.0, 0.0, 0.0, 0.0);
-    float3 cl = saturate(col / max(alpha, 0.0001)) * c9.w;
+    float3 cl = saturate(col / alpha) * c9.w;
+    cl = lerp(hz, cl, exp(-t0 / 45000.0));                  // aerial perspective
+    return float4(cl * alpha, alpha);
+}
 
-    float3 hv = normalize(float3(v.x, 0.02, v.z));
-    float3 hz = atmos(hv, s, up, 0.25);
-    float fade = exp(-t0 / 45000.0);
-    cl = lerp(hz, cl, fade);
-    return float4(saturate(cl), alpha);
+float4 main(float2 uv : TEXCOORD0) : COLOR
+{
+    float2 n  = float2(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0);
+    float3 v  = normalize(c0.xyz + n.x * c0.w * c1.xyz + n.y * c1.w * c2.xyz);
+    float3 s  = normalize(c3.xyz);
+    float3 up = c5.xyz;
+    float3 cam = float3(c7.x, c7.y, c7.z);
+
+    // interleaved-gradient noise: smooth, low-visibility dither instead of white noise
+    float2 ip  = floor(uv * c11.yz);
+    float  jit = frac(52.9829189 * frac(dot(ip, float2(0.06711056, 0.00583715))));
+    float  mu  = dot(v, s);
+    float  sy  = dot(s, up);
+
+    // lighting that follows the sun: orange/red sun colour near the horizon, no sun at night,
+    // ambient taken from the real sky colour
+    float  dayT    = saturate((sy + 0.10) / 0.35);
+    float  dayLum  = lerp(0.04, 1.0, dayT);
+    float  warm    = saturate((0.32 - sy) / 0.32) * saturate((sy + 0.18) / 0.18);
+    float3 sunTrans = exp(-float3(0.042, 0.098, 0.24) * 0.9 / (max(sy, 0.0) + 0.08));
+    float3 sunCol  = sunTrans * c9.y * saturate((sy + 0.05) / 0.12);
+    float3 zen     = atmos(up, s, up, 0.0);
+    float3 ambTop  = lerp(zen, float3(0.95, 0.97, 1.0), 0.5) * dayLum * c9.z * 1.1 + float3(1.0, 0.60, 0.35) * warm * 0.10;
+    float3 ambBot  = ambTop * float3(0.55, 0.60, 0.72) + float3(1.0, 0.50, 0.25) * warm * 0.16;
+    float3 hz      = atmos(normalize(float3(v.x, 0.02, v.z)), s, up, 0.25);
+
+    float tA = 1.0e9;
+    float tB = 1.0e9;
+    float4 A = float4(0.0, 0.0, 0.0, 0.0);
+    float4 B = float4(0.0, 0.0, 0.0, 0.0);
+    if (c14.x > 0.5) A = marchLayer(cam, v, c8,  c13.x, c13.z, jit,             s, mu, sunCol, ambTop, ambBot, hz, tA);
+    if (c14.x > 1.5) B = marchLayer(cam, v, c12, c13.y, c13.w, frac(jit + 0.5), s, mu, sunCol, ambTop, ambBot, hz, tB);
+
+    float4 R;
+    if (tA <= tB) R = float4(A.rgb + (1.0 - A.a) * B.rgb, A.a + (1.0 - A.a) * B.a);
+    else          R = float4(B.rgb + (1.0 - B.a) * A.rgb, B.a + (1.0 - B.a) * A.a);
+    if (R.a < 0.002) return float4(0.0, 0.0, 0.0, 0.0);
+    return float4(saturate(R.rgb / R.a), R.a);
+}
+)HLSL";
+
+// clouds over terrain (seen from above / through gaps): only downward rays, alpha-blended
+static const char* kCloudComp = R"HLSL(
+float4 main(float2 uv : TEXCOORD0) : COLOR
+{
+    float2 n  = float2(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0);
+    float3 v  = normalize(c0.xyz + n.x * c0.w * c1.xyz + n.y * c1.w * c2.xyz);
+    float  k  = saturate((-dot(v, c5.xyz) - 0.01) * 60.0);
+    float4 c  = sampleCloud(uv);
+    return float4(c.rgb, c.a * k * c11.x);
 }
 )HLSL";
 
 static ID3DXBuffer* g_psBuf;
 static ID3DXBuffer* g_psBuf2;
 static ID3DXBuffer* g_psBuf3;
+static ID3DXBuffer* g_psBuf4;
 static ID3DXBuffer* CompileSrc(const char* mainSrc, const char* tag, const char* target) {
     size_t la = strlen(kCommon), lb = strlen(mainSrc);
     char* src = (char*)malloc(la + lb + 1);
@@ -408,6 +495,7 @@ static IDirect3DSurface9*     rTexSurf;
 static IDirect3DPixelShader9* rPS;
 static IDirect3DPixelShader9* rPS2;
 static IDirect3DPixelShader9* rPS3;
+static IDirect3DPixelShader9* rPS4;
 static IDirect3DVolumeTexture9* rVol;
 static IDirect3DTexture9*     rCloudTex;
 static IDirect3DSurface9*     rCloudSurf;
@@ -419,7 +507,7 @@ static bool g_failed;
 #define REL(p) do { if (p) { (p)->Release(); (p) = 0; } } while (0)
 
 static void ReleaseRes() {
-    REL(rSB); REL(rPS); REL(rPS2); REL(rPS3); REL(rVol); REL(rCloudSurf); REL(rCloudTex); REL(rTexSurf); REL(rTex);
+    REL(rSB); REL(rPS); REL(rPS2); REL(rPS3); REL(rPS4); REL(rVol); REL(rCloudSurf); REL(rCloudTex); REL(rTexSurf); REL(rTex);
     rdev = 0; rW = rH = 0;
 }
 static IDirect3DVolumeTexture9* MakeNoiseVolume(IDirect3DDevice9* d) {
@@ -472,6 +560,11 @@ static bool CreateRes(IDirect3DDevice9* d, const D3DSURFACE_DESC& bd) {
     if (g_psBuf3) {
         hr = d->CreatePixelShader((const DWORD*)g_psBuf3->GetBufferPointer(), &rPS3);
         if (FAILED(hr)) { Log("CreatePixelShader(cloud) failed 0x%08x (GPU without ps_3_0?)", (unsigned)hr); rPS3 = 0; }
+    }
+    if (!g_psBuf4) g_psBuf4 = CompileSrc(kCloudComp, "cloudcomp", "ps_2_b");
+    if (g_psBuf4) {
+        hr = d->CreatePixelShader((const DWORD*)g_psBuf4->GetBufferPointer(), &rPS4);
+        if (FAILED(hr)) { Log("CreatePixelShader(cloudcomp) failed 0x%08x", (unsigned)hr); rPS4 = 0; }
     }
     rCloudW = bd.Width / 2; rCloudH = bd.Height / 2;
     hr = d->CreateTexture(rCloudW, rCloudH, 1, D3DUSAGE_RENDERTARGET, D3DFMT_A8R8G8B8, D3DPOOL_DEFAULT, &rCloudTex, 0);
@@ -577,36 +670,45 @@ static void DrawOverlay(IDirect3DDevice9* d) {
     bool useDepth = g.depthMask && oldDS != 0;
     float qz = useDepth ? 1.0f : 0.0f;
     K[4][2] = useDepth ? 1.0f : 0.0f;
-    bool doHaze = useDepth && g.hazeOn && g.hazeStrength > 0.001f && rPS2 != 0;
+    bool z0ok = false;
     float z0 = 1.0f;
-    if (doHaze) {
+    if (useDepth) {
         float A = g_proj._33, B = g_proj._43;
         z0 = (g.hazeZ0 > 0.f) ? g.hazeZ0 : (A + B / g.hazeMinDist);
-        if (!(z0 > 0.f && z0 < 1.f)) doHaze = false;
+        z0ok = (z0 > 0.f && z0 < 1.f);
         static bool logged;
         if (!logged) {
             logged = true;
             float nr = (A != 0.f) ? -B / A : 0.f, fr = (A != 1.f) ? A * nr / (A - 1.f) : 0.f;
-            Log("haze plane: _33=%g _43=%g near=%g far=%g z0=%g enabled=%d", A, B, nr, fr, z0, (int)doHaze);
-            D3DSURFACE_DESC dd; IDirect3DSurface9* ds = oldDS;
-            if (ds && SUCCEEDED(ds->GetDesc(&dd))) Log("depth surface %ux%u fmt=%d", dd.Width, dd.Height, (int)dd.Format);
+            Log("depth plane: _33=%g _43=%g near=%g far=%g z0=%g ok=%d", A, B, nr, fr, z0, (int)z0ok);
+            D3DSURFACE_DESC dd;
+            if (oldDS && SUCCEEDED(oldDS->GetDesc(&dd))) Log("depth surface %ux%u fmt=%d", dd.Width, dd.Height, (int)dd.Format);
         }
     }
+    bool doHaze = z0ok && g.hazeOn && g.hazeStrength > 0.001f && rPS2 != 0;
 
-    // cloud shader constants (registers c7..c11)
+    // cloud shader constants (registers c7..c14)
     bool doClouds = g.cloudsOn && !g.zUp && rPS3 && rCloudSurf && rCloudTex && rVol && g_havePos;
-    float K2[5][4] = { {0,0,0,0}, {0,0,0,0}, {0,0,0,0}, {0,0,0,0}, {0,0,0,0} };
+    float K2[8][4] = { {0,0,0,0}, {0,0,0,0}, {0,0,0,0}, {0,0,0,0}, {0,0,0,0}, {0,0,0,0}, {0,0,0,0}, {0,0,0,0} };
     if (doClouds) {
+        WxLayer L[2]; int nl = 0;
+        if (g.cloudWeather && g_nwx >= 0) { nl = g_nwx; for (int i = 0; i < nl && i < 2; i++) L[i] = g_wx[i]; }
+        else { nl = 1; L[0].base = g.cloudBase; L[0].top = g.cloudTop; L[0].cov = g.cloudCov; L[0].erode = g.cloudErode; L[0].stretch = 1.f; L[0].sScale = 1.f; }
+        if (nl < 2) { L[1].base = L[1].top = 0.f; L[1].cov = 0.f; L[1].erode = 0.4f; L[1].stretch = 1.f; L[1].sScale = 1.f; }
+        if (nl < 1) { L[0] = L[1]; }
         double psi = (g.autoSun && g_haveSun) ? (double)g.azOff * 0.0174532925 : 0.0;
         double wx = g_posE * cos(psi) + g_posN * sin(psi), wz = g_posN * cos(psi) - g_posE * sin(psi);
         const double PER = 48000.0;
         wx = fmod(wx, PER); if (wx < 0) wx += PER;
         wz = fmod(wz, PER); if (wz < 0) wz += PER;
         K2[0][0] = (float)wx; K2[0][1] = (float)g_altMSL; K2[0][2] = (float)wz;
-        K2[1][0] = g.cloudBase; K2[1][1] = g.cloudTop; K2[1][2] = g.cloudCov; K2[1][3] = g.cloudErode;
+        K2[1][0] = L[0].base; K2[1][1] = L[0].top; K2[1][2] = L[0].cov; K2[1][3] = L[0].erode;
         K2[2][0] = g.cloudSigma; K2[2][1] = g.cloudSun; K2[2][2] = 0.9f; K2[2][3] = g.cloudBright;
         K2[3][0] = 1.f / 16000.f; K2[3][1] = 1.f / 3200.f; K2[3][2] = 1.f / 48000.f;
         K2[4][0] = 1.0f; K2[4][1] = (float)rCloudW; K2[4][2] = (float)rCloudH;
+        K2[5][0] = L[1].base; K2[5][1] = L[1].top; K2[5][2] = L[1].cov; K2[5][3] = L[1].erode;
+        K2[6][0] = L[0].stretch; K2[6][1] = L[1].stretch; K2[6][2] = L[0].sScale; K2[6][3] = L[1].sScale;
+        K2[7][0] = (float)nl;
     }
 
     if (SUCCEEDED(d->StretchRect(bb, 0, rTexSurf, 0, D3DTEXF_NONE))) {
@@ -638,14 +740,14 @@ static void DrawOverlay(IDirect3DDevice9* d) {
             d->SetVertexShader(0);
             d->SetPixelShader(rPS3);
             d->SetPixelShaderConstantF(0, &K[0][0], 7);
-            d->SetPixelShaderConstantF(7, &K2[0][0], 5);
+            d->SetPixelShaderConstantF(7, &K2[0][0], 8);
             d->SetFVF(D3DFVF_XYZRHW | D3DFVF_TEX1);
             float cw = (float)rCloudW, ch = (float)rCloudH;
             Vtx cq[4] = {
                 { -0.5f, -0.5f, 0.f, 1.f, 0.f, 0.f }, { cw - 0.5f, -0.5f, 0.f, 1.f, 1.f, 0.f },
                 { -0.5f, ch - 0.5f, 0.f, 1.f, 0.f, 1.f }, { cw - 0.5f, ch - 0.5f, 0.f, 1.f, 1.f, 1.f },
             };
-            d->DrawPrimitiveUP(D3DPT_TRIANGLESTRIP, 2, cq, sizeof(Vtx));
+            if (K2[7][0] > 0.5f) d->DrawPrimitiveUP(D3DPT_TRIANGLESTRIP, 2, cq, sizeof(Vtx));
             d->SetTexture(1, 0);
             d->SetDepthStencilSurface(oldDS);
         }
@@ -682,7 +784,7 @@ static void DrawOverlay(IDirect3DDevice9* d) {
         d->SetVertexShader(0);
         d->SetPixelShader(rPS);
         d->SetPixelShaderConstantF(0, &K[0][0], 7);
-        d->SetPixelShaderConstantF(7, &K2[0][0], 5);
+        d->SetPixelShaderConstantF(7, &K2[0][0], 8);
         d->SetFVF(D3DFVF_XYZRHW | D3DFVF_TEX1);
 
         float w = (float)bd.Width, h = (float)bd.Height;
@@ -703,6 +805,21 @@ static void DrawOverlay(IDirect3DDevice9* d) {
             d->SetRenderState(D3DRS_ALPHABLENDENABLE, TRUE);
             d->SetPixelShader(rPS2);
             d->DrawPrimitiveUP(D3DPT_TRIANGLESTRIP, 2, hq, sizeof(Vtx));
+            d->SetRenderState(D3DRS_ALPHABLENDENABLE, FALSE);
+            d->SetRenderState(D3DRS_ZFUNC, D3DCMP_LESSEQUAL);
+            d->SetPixelShader(rPS);
+        }
+        if (doClouds && g.cloudTerrain && K2[7][0] > 0.5f && z0ok && rPS4) {   // clouds below / in front of terrain, seen from above
+            Vtx tq[4]; memcpy(tq, q, sizeof(q));
+            for (int i = 0; i < 4; i++) tq[i].z = z0;
+            d->SetRenderState(D3DRS_ZFUNC, D3DCMP_LESS);
+            d->SetRenderState(D3DRS_BLENDOP, D3DBLENDOP_ADD);
+            d->SetRenderState(D3DRS_SEPARATEALPHABLENDENABLE, FALSE);
+            d->SetRenderState(D3DRS_SRCBLEND, D3DBLEND_SRCALPHA);
+            d->SetRenderState(D3DRS_DESTBLEND, D3DBLEND_INVSRCALPHA);
+            d->SetRenderState(D3DRS_ALPHABLENDENABLE, TRUE);
+            d->SetPixelShader(rPS4);
+            d->DrawPrimitiveUP(D3DPT_TRIANGLESTRIP, 2, tq, sizeof(Vtx));
             d->SetRenderState(D3DRS_ALPHABLENDENABLE, FALSE);
             d->SetRenderState(D3DRS_ZFUNC, D3DCMP_LESSEQUAL);
             d->SetPixelShader(rPS);
@@ -881,6 +998,7 @@ typedef HRESULT (WINAPI* SC_CloseFn)(HANDLE);
 typedef HRESULT (WINAPI* SC_AddFn)(HANDLE, DWORD, const char*, const char*, DWORD, float, DWORD);
 typedef HRESULT (WINAPI* SC_ReqFn)(HANDLE, DWORD, DWORD, DWORD, DWORD, DWORD, DWORD, DWORD, DWORD);
 typedef HRESULT (WINAPI* SC_NextFn)(HANDLE, void**, DWORD*);
+typedef HRESULT (WINAPI* SC_WxFn)(HANDLE, DWORD, float, float, float);
 
 static HMODULE LoadSimConnect() {
     HMODULE m = LoadLibraryA("SimConnect.dll");
@@ -922,9 +1040,53 @@ static void SunPos(double day, double hrs, double lat, double lon, double* el, d
     *az = (ha > 0) ? fmod(a + 180.0, 360.0) : fmod(540.0 - a, 360.0);
 }
 
+// METAR cloud groups (FEW/SCT/BKN/OVC + hundreds of feet AGL) -> up to two slabs (lowest + highest)
+static void ParseMetar(const char* metar) {
+    char buf[640]; strncpy(buf, metar, sizeof(buf) - 1); buf[sizeof(buf) - 1] = 0;
+    double ground = g_altMSL - (double)g_altAGL;
+    if (ground < -400.0 || ground > 6000.0) ground = 0.0;
+    WxLayer f[8]; int nf = 0;
+    for (char* tok = strtok(buf, " \r\n\t"); tok; tok = strtok(0, " \r\n\t")) {
+        float cov = -1.f;
+        if (!strncmp(tok, "FEW", 3)) cov = 0.20f; else if (!strncmp(tok, "SCT", 3)) cov = 0.45f;
+        else if (!strncmp(tok, "BKN", 3)) cov = 0.70f; else if (!strncmp(tok, "OVC", 3)) cov = 1.00f;
+        if (cov < 0.f || strlen(tok) < 6 || !isdigit((unsigned char)tok[3]) || !isdigit((unsigned char)tok[4]) || !isdigit((unsigned char)tok[5])) continue;
+        int hund = (tok[3] - '0') * 100 + (tok[4] - '0') * 10 + (tok[5] - '0');
+        bool cb = strstr(tok + 6, "CB") || strstr(tok + 6, "TCU");
+        float agl = hund * 30.48f;
+        WxLayer w;
+        w.base = (float)ground + agl;
+        float th = agl < 1500.f ? 1300.f : (agl < 3500.f ? 1000.f : (agl < 6500.f ? 700.f : 450.f));
+        if (cb) th = 3500.f;
+        w.top = w.base + th; w.cov = cov;
+        if (agl >= 6000.f)      { w.erode = 0.55f; w.stretch = 0.35f; w.sScale = 0.45f; }   // cirrus-like
+        else if (agl >= 3000.f) { w.erode = 0.50f; w.stretch = 0.60f; w.sScale = 0.70f; }   // altocumulus
+        else                    { w.erode = 0.40f; w.stretch = 1.00f; w.sScale = 1.00f; }   // cumulus / stratocumulus
+        if (nf < 8) f[nf++] = w;
+    }
+    WxLayer out[2]; int n = 0;
+    if (nf > 0) {
+        int lo = 0, hi = 0;
+        for (int i = 1; i < nf; i++) { if (f[i].base < f[lo].base) lo = i; if (f[i].base > f[hi].base) hi = i; }
+        out[n++] = f[lo];
+        if (hi != lo && f[hi].base - f[lo].base > 800.f) out[n++] = f[hi];
+    }
+    static char last[640];
+    if (strcmp(last, metar) != 0) {
+        strncpy(last, metar, sizeof(last) - 1);
+        Log("METAR: %s", metar);
+        for (int i = 0; i < n; i++)
+            Log("  cloud layer %d: base=%.0f m top=%.0f m coverage=%.2f erode=%.2f stretch=%.2f", i, out[i].base, out[i].top, out[i].cov, out[i].erode, out[i].stretch);
+        if (n == 0) Log("  no cloud groups (clear sky)");
+    }
+    for (int i = 0; i < n; i++) g_wx[i] = out[i];
+    g_nwx = n;
+}
+
 static DWORD WINAPI SimThread(LPVOID) {
     HANDLE h = 0;
-    SC_OpenFn pOpen = 0; SC_CloseFn pClose = 0; SC_AddFn pAdd = 0; SC_ReqFn pReq = 0; SC_NextFn pNext = 0;
+    SC_OpenFn pOpen = 0; SC_CloseFn pClose = 0; SC_AddFn pAdd = 0; SC_ReqFn pReq = 0; SC_NextFn pNext = 0; SC_WxFn pWx = 0;
+    DWORD lastWx = 0;
     int fails = 0, updates = 0;
     for (;;) {
         if (!h) {
@@ -936,6 +1098,8 @@ static DWORD WINAPI SimThread(LPVOID) {
                     pAdd   = (SC_AddFn)GetProcAddress(m, "SimConnect_AddToDataDefinition");
                     pReq   = (SC_ReqFn)GetProcAddress(m, "SimConnect_RequestDataOnSimObject");
                     pNext  = (SC_NextFn)GetProcAddress(m, "SimConnect_GetNextDispatch");
+                    pWx    = (SC_WxFn)GetProcAddress(m, "SimConnect_WeatherRequestInterpolatedObservation");
+                    Log("SimConnect weather export: %p", (void*)pWx);
                     Log("SimConnect exports: open=%p close=%p add=%p req=%p next=%p",
                         (void*)pOpen, (void*)pClose, (void*)pAdd, (void*)pReq, (void*)pNext);
                     if (!pOpen || !pAdd || !pReq || !pNext) pOpen = 0;
@@ -991,7 +1155,10 @@ static DWORD WINAPI SimThread(LPVOID) {
                 g_posE = (v[1] - lon0) * 111320.0 * cos(lat0 * 0.0174532925);
                 g_posN = (v[0] - lat0) * 110574.0;
                 g_altMSL = v[2];
+                g_lat = v[0]; g_lon = v[1];
                 g_havePos = true;
+            } else if (id == 10 /*WEATHER_OBSERVATION*/ && hd[0] > 16) {
+                ParseMetar((const char*)pd + 16);
             } else if (id == 1) {
                 Log("SimConnect exception id=%lu", (unsigned long)hd[3]);
             } else if (id == 3) {
@@ -1000,6 +1167,11 @@ static DWORD WINAPI SimThread(LPVOID) {
                 h = 0; g_haveSun = false;
                 break;
             }
+        }
+        if (pWx && g_havePos && GetTickCount() - lastWx > 15000) {
+            lastWx = GetTickCount();
+            HRESULT wr = pWx(h, 4, (float)g_lat, (float)g_lon, (float)g_altMSL);
+            static int wl = 0; if (wl++ < 3) Log("weather request -> 0x%08x", (unsigned)wr);
         }
         Sleep(got ? 4 : 100);
     }
@@ -1099,7 +1271,7 @@ BOOL WINAPI DllMain(HINSTANCE h, DWORD reason, LPVOID) {
         sprintf(g_ini, "%s\\skyscatter.ini", g_dir);
         char lp[MAX_PATH]; sprintf(lp, "%s\\skyscatter.log", g_dir);
         g_log = fopen(lp, "w");
-        Log("SkyScatter v0.4.0 loaded");
+        Log("SkyScatter v0.5.0 loaded");
     }
     return TRUE;
 }
