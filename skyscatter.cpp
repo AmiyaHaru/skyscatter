@@ -56,8 +56,8 @@ struct Cfg {
     float elOff = 0.f;        // degrees, elevation fine tune
     int   hazeOn = 1;         // distance haze on terrain (needs depth_mask)
     float hazeStrength = 1.f;
-    float hazeDensity = 0.8f; // multiplies extinction (1/visibility)
-    float hazeMax = 0.9f;     // max haze opacity
+    float hazeDensity = 0.3f; // multiplies extinction (1/visibility)
+    float hazeMax = 0.6f;     // max haze opacity
     float hazeMinDist = 150.f;// metres: nearer pixels (cockpit, own aircraft) get no haze
     float hazeZ0 = 0.f;       // >0 overrides the auto-computed depth plane
     int   cloudWeather = 1;   // layers from the sim's METAR (SimConnect); 0 = use cloud_base/top/coverage below
@@ -113,8 +113,8 @@ static void LoadCfg() {
     g.cloudSun  = F("cloud_sun_light", 2.3f);
     g.hazeOn   = (int)F("haze_on", 1);
     g.hazeStrength = F("haze_strength", 1.f);
-    g.hazeDensity  = F("haze_density", 0.8f);
-    g.hazeMax  = F("haze_max", 0.9f);
+    g.hazeDensity  = F("haze_density", 0.3f);
+    g.hazeMax  = F("haze_max", 0.6f);
     g.hazeMinDist = F("haze_min_dist", 150.f);
     g.hazeZ0   = F("haze_z0", 0.f);
     g.autoSun  = (int)F("auto_sun", 1);
@@ -1227,7 +1227,7 @@ static DWORD WINAPI SimThread(LPVOID) {
             } else if (id == 8 && hd[3] == 2 && hd[0] >= 40 + 16) {
                 double v[2]; memcpy(v, (BYTE*)pd + 40, sizeof(v));
                 g_altAGL = (float)v[0];
-                if (v[1] > 100.0) g_vis = (float)(v[1] > 80000.0 ? 80000.0 : v[1]);
+                if (v[1] > 100.0) g_vis = (float)(v[1] > 120000.0 ? 120000.0 : v[1]);
                 static int hl = 0;
                 if (hl++ % 10 == 0) Log("haze inputs: altAGL=%.0f m  visibility=%.0f m", v[0], v[1]);
             } else if (id == 8 && hd[3] == 3 && hd[0] >= 40 + 24) {
@@ -1353,7 +1353,7 @@ BOOL WINAPI DllMain(HINSTANCE h, DWORD reason, LPVOID) {
         sprintf(g_ini, "%s\\skyscatter.ini", g_dir);
         char lp[MAX_PATH]; sprintf(lp, "%s\\skyscatter.log", g_dir);
         g_log = fopen(lp, "w");
-        Log("SkyScatter v0.6.1 loaded");
+        Log("SkyScatter v0.6.2 loaded");
     }
     return TRUE;
 }
