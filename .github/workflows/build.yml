@@ -25,19 +25,20 @@ jobs:
         run: |
           $src = Get-Content skyscatter.cpp -Raw
           $m = [regex]::Matches($src, '(?s)R"HLSL\((.*?)\)HLSL"')
-          if ($m.Count -ne 5) { throw "expected 5 shader strings (common, sky, haze, cloud, cloudcomp), got $($m.Count)" }
+          if ($m.Count -ne 6) { throw "expected 6 shader strings (common, sky, haze, cloud, enhance, cloudcomp), got $($m.Count)" }
           $common = $m[0].Groups[1].Value
           Set-Content -Path sky.hlsl  -Value ($common + $m[1].Groups[1].Value) -Encoding ascii
           Set-Content -Path haze.hlsl -Value ($common + $m[2].Groups[1].Value) -Encoding ascii
           Set-Content -Path cloud.hlsl -Value ($common + $m[3].Groups[1].Value) -Encoding ascii
-          Set-Content -Path comp.hlsl -Value ($common + $m[4].Groups[1].Value) -Encoding ascii
+          Set-Content -Path enh.hlsl -Value ($common + $m[4].Groups[1].Value) -Encoding ascii
+          Set-Content -Path comp.hlsl -Value ($common + $m[5].Groups[1].Value) -Encoding ascii
           $fxc = (Get-Command fxc.exe -ErrorAction SilentlyContinue).Source
           if (-not $fxc) {
             $fxc = Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\bin" -Recurse -Filter fxc.exe |
                    Where-Object { $_.FullName -like "*\x86\*" } | Select-Object -First 1 -ExpandProperty FullName
           }
           Write-Host "fxc = $fxc"
-          foreach ($n in "sky","haze","comp") {
+          foreach ($n in "sky","haze","enh","comp") {
             & $fxc /nologo /T ps_2_b /E main /Fo "$n.cso" "$n.hlsl"
             if ($LASTEXITCODE -ne 0) { exit 1 }
           }
@@ -49,7 +50,7 @@ jobs:
       - name: Build installer
         shell: pwsh
         run: |
-          $v = "0.5.0"
+          $v = "0.6.0"
           if ($env:GITHUB_REF -like "refs/tags/v*") { $v = $env:GITHUB_REF_NAME.TrimStart("v") }
           $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
           if (-not (Test-Path $iscc)) { choco install innosetup -y --no-progress }

@@ -62,7 +62,9 @@ struct Cfg {
     float hazeZ0 = 0.f;       // >0 overrides the auto-computed depth plane
     int   cloudWeather = 1;   // layers from the sim's METAR (SimConnect); 0 = use cloud_base/top/coverage below
     int   cloudTerrain = 1;   // also draw clouds over terrain (seen from above)
-    int   cloudsOn = 1;       // own volumetric clouds (replace the game's)
+    int   enhOn = 1;          // enhance the game's own clouds (post-process)
+    float enhStr = 1.0f, enhContrast = 1.6f;
+    int   cloudsOn = 0;       // own volumetric clouds (replace the game's)
     float cloudBase = 1800.f, cloudTop = 3300.f;   // metres MSL
     float cloudCov = 0.5f, cloudErode = 0.4f, cloudSigma = 0.0105f, cloudBright = 1.0f, cloudSun = 2.3f;
     int   depthMask = 1;      // 1 = only draw where the game's depth buffer is empty (sky)
@@ -96,7 +98,10 @@ static void LoadCfg() {
     g.mask     = (int)F("mask_mode", 2);
     g.zUp      = (int)F("world_up_z", 0);
     g.depthMask = (int)F("depth_mask", 1);
-    g.cloudsOn = (int)F("cloud_on", 1);
+    g.cloudsOn = (int)F("cloud_on", 0);
+    g.enhOn = (int)F("enhance_clouds", 1);
+    g.enhStr = F("enhance_strength", 1.0f);
+    g.enhContrast = F("enhance_contrast", 1.6f);
     g.cloudWeather = (int)F("cloud_from_weather", 1);
     g.cloudTerrain = (int)F("cloud_over_terrain", 1);
     g.cloudBase = F("cloud_base_m", 1800.f);
@@ -447,6 +452,49 @@ float4 main(float2 uv : TEXCOORD0) : COLOR
 }
 )HLSL";
 
+
+// enhance the game's own clouds: detect bright low-saturation pixels, add local contrast,
+// cool shaded sides, bright / sun-coloured lit tops
+static const char* kEnhMain = R"HLSL(
+sampler2D scn : register(s0);
+float4 main(float2 uv : TEXCOORD0) : COLOR
+{
+    float2 tx = 1.0 / (2.0 * c11.yz);
+    float3 c  = tex2D(scn, uv).rgb;
+    float  mn = min(c.r, min(c.g, c.b));
+    float  mx = max(c.r, max(c.g, c.b));
+    float  sat = (mx - mn) / max(mx, 0.001);
+    float  m  = saturate((mn - 0.50) / 0.28) * (1.0 - saturate((sat - 0.10) / 0.18));
+    if (m < 0.01) return float4(0.0, 0.0, 0.0, 0.0);
+
+    float3 w = float3(0.30, 0.59, 0.11);
+    float lum = dot(c, w);
+    float bl = 0.0;
+    bl += dot(tex2D(scn, uv + tx * float2( 7.0,  0.0)).rgb, w);
+    bl += dot(tex2D(scn, uv + tx * float2(-7.0,  0.0)).rgb, w);
+    bl += dot(tex2D(scn, uv + tx * float2( 0.0,  7.0)).rgb, w);
+    bl += dot(tex2D(scn, uv + tx * float2( 0.0, -7.0)).rgb, w);
+    bl += dot(tex2D(scn, uv + tx * float2( 5.0,  5.0)).rgb, w);
+    bl += dot(tex2D(scn, uv + tx * float2(-5.0,  5.0)).rgb, w);
+    bl += dot(tex2D(scn, uv + tx * float2( 5.0, -5.0)).rgb, w);
+    bl += dot(tex2D(scn, uv + tx * float2(-5.0, -5.0)).rgb, w);
+    bl = bl * 0.125;
+
+    float sy   = dot(normalize(c3.xyz), c5.xyz);
+    float day  = saturate((sy + 0.08) / 0.30);
+    float warm = saturate((0.35 - sy) / 0.35) * saturate((sy + 0.12) / 0.15);
+
+    float3 o = c + (lum - bl) * c14.z;                              // local contrast
+    float lit = saturate((lum - 0.55) / 0.45);
+    float shd = saturate((0.92 - bl) * 2.6);
+    o = lerp(o, o * float3(0.74, 0.84, 1.0), shd * 0.75);           // cool blue shaded sides
+    o *= 1.0 + 0.14 * lit;                                          // brighter tops
+    o *= lerp(float3(1.0, 1.0, 1.0), float3(1.18, 0.84, 0.62), warm * lit * 0.9);   // warm sun at low elevation
+    o *= lerp(0.55, 1.0, day);
+    return float4(saturate(o), m * c14.y);
+}
+)HLSL";
+
 // clouds over terrain (seen from above / through gaps): only downward rays, alpha-blended
 static const char* kCloudComp = R"HLSL(
 float4 main(float2 uv : TEXCOORD0) : COLOR
@@ -463,6 +511,7 @@ static ID3DXBuffer* g_psBuf;
 static ID3DXBuffer* g_psBuf2;
 static ID3DXBuffer* g_psBuf3;
 static ID3DXBuffer* g_psBuf4;
+static ID3DXBuffer* g_psBuf5;
 static ID3DXBuffer* CompileSrc(const char* mainSrc, const char* tag, const char* target) {
     size_t la = strlen(kCommon), lb = strlen(mainSrc);
     char* src = (char*)malloc(la + lb + 1);
@@ -496,6 +545,7 @@ static IDirect3DPixelShader9* rPS;
 static IDirect3DPixelShader9* rPS2;
 static IDirect3DPixelShader9* rPS3;
 static IDirect3DPixelShader9* rPS4;
+static IDirect3DPixelShader9* rPS5;
 static IDirect3DVolumeTexture9* rVol;
 static IDirect3DTexture9*     rCloudTex;
 static IDirect3DSurface9*     rCloudSurf;
@@ -507,7 +557,7 @@ static bool g_failed;
 #define REL(p) do { if (p) { (p)->Release(); (p) = 0; } } while (0)
 
 static void ReleaseRes() {
-    REL(rSB); REL(rPS); REL(rPS2); REL(rPS3); REL(rPS4); REL(rVol); REL(rCloudSurf); REL(rCloudTex); REL(rTexSurf); REL(rTex);
+    REL(rSB); REL(rPS); REL(rPS2); REL(rPS3); REL(rPS4); REL(rPS5); REL(rVol); REL(rCloudSurf); REL(rCloudTex); REL(rTexSurf); REL(rTex);
     rdev = 0; rW = rH = 0;
 }
 static IDirect3DVolumeTexture9* MakeNoiseVolume(IDirect3DDevice9* d) {
@@ -560,6 +610,11 @@ static bool CreateRes(IDirect3DDevice9* d, const D3DSURFACE_DESC& bd) {
     if (g_psBuf3) {
         hr = d->CreatePixelShader((const DWORD*)g_psBuf3->GetBufferPointer(), &rPS3);
         if (FAILED(hr)) { Log("CreatePixelShader(cloud) failed 0x%08x (GPU without ps_3_0?)", (unsigned)hr); rPS3 = 0; }
+    }
+    if (!g_psBuf5) g_psBuf5 = CompileSrc(kEnhMain, "enhance", "ps_2_b");
+    if (g_psBuf5) {
+        hr = d->CreatePixelShader((const DWORD*)g_psBuf5->GetBufferPointer(), &rPS5);
+        if (FAILED(hr)) { Log("CreatePixelShader(enhance) failed 0x%08x", (unsigned)hr); rPS5 = 0; }
     }
     if (!g_psBuf4) g_psBuf4 = CompileSrc(kCloudComp, "cloudcomp", "ps_2_b");
     if (g_psBuf4) {
@@ -690,6 +745,8 @@ static void DrawOverlay(IDirect3DDevice9* d) {
     // cloud shader constants (registers c7..c14)
     bool doClouds = g.cloudsOn && !g.zUp && rPS3 && rCloudSurf && rCloudTex && rVol && g_havePos;
     float K2[8][4] = { {0,0,0,0}, {0,0,0,0}, {0,0,0,0}, {0,0,0,0}, {0,0,0,0}, {0,0,0,0}, {0,0,0,0}, {0,0,0,0} };
+    K2[4][1] = (float)rCloudW; K2[4][2] = (float)rCloudH;
+    K2[7][1] = g.enhStr; K2[7][2] = g.enhContrast;
     if (doClouds) {
         WxLayer L[2]; int nl = 0;
         if (g.cloudWeather && g_nwx >= 0) { nl = g_nwx; for (int i = 0; i < nl && i < 2; i++) L[i] = g_wx[i]; }
@@ -794,6 +851,25 @@ static void DrawOverlay(IDirect3DDevice9* d) {
             { -0.5f, h-0.5f, qz, 1.f, 0.f, 1.f },
             { w-0.5f, h-0.5f, qz, 1.f, 1.f, 1.f },
         };
+        if (z0ok && g.enhOn && rPS5 && g.enhStr > 0.001f) {   // enhance the game's clouds (before haze, so haze still applies on top)
+            Vtx eq[4]; memcpy(eq, q, sizeof(q));
+            for (int i = 0; i < 4; i++) eq[i].z = z0;
+            d->SetSamplerState(0, D3DSAMP_MINFILTER, D3DTEXF_LINEAR);
+            d->SetSamplerState(0, D3DSAMP_MAGFILTER, D3DTEXF_LINEAR);
+            d->SetRenderState(D3DRS_ZFUNC, D3DCMP_LESS);
+            d->SetRenderState(D3DRS_BLENDOP, D3DBLENDOP_ADD);
+            d->SetRenderState(D3DRS_SEPARATEALPHABLENDENABLE, FALSE);
+            d->SetRenderState(D3DRS_SRCBLEND, D3DBLEND_SRCALPHA);
+            d->SetRenderState(D3DRS_DESTBLEND, D3DBLEND_INVSRCALPHA);
+            d->SetRenderState(D3DRS_ALPHABLENDENABLE, TRUE);
+            d->SetPixelShader(rPS5);
+            d->DrawPrimitiveUP(D3DPT_TRIANGLESTRIP, 2, eq, sizeof(Vtx));
+            d->SetRenderState(D3DRS_ALPHABLENDENABLE, FALSE);
+            d->SetRenderState(D3DRS_ZFUNC, D3DCMP_LESSEQUAL);
+            d->SetSamplerState(0, D3DSAMP_MINFILTER, D3DTEXF_POINT);
+            d->SetSamplerState(0, D3DSAMP_MAGFILTER, D3DTEXF_POINT);
+            d->SetPixelShader(rPS);
+        }
         if (doHaze) {   // distance haze: only where the depth buffer is farther than z0 (terrain, not cockpit)
             Vtx hq[4]; memcpy(hq, q, sizeof(q));
             for (int i = 0; i < 4; i++) hq[i].z = z0;
@@ -1277,7 +1353,7 @@ BOOL WINAPI DllMain(HINSTANCE h, DWORD reason, LPVOID) {
         sprintf(g_ini, "%s\\skyscatter.ini", g_dir);
         char lp[MAX_PATH]; sprintf(lp, "%s\\skyscatter.log", g_dir);
         g_log = fopen(lp, "w");
-        Log("SkyScatter v0.5.0 loaded");
+        Log("SkyScatter v0.6.0 loaded");
     }
     return TRUE;
 }
