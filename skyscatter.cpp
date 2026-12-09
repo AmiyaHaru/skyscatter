@@ -264,6 +264,9 @@ float4 main(float2 uv : TEXCOORD0) : COLOR
     float3 a = atmos(v, normalize(c3.xyz), c5.xyz, 1.0);
     float4 cld = sampleCloud(uv);
     a = lerp(a, cld.rgb, cld.a * c11.x);
+    // keep the game's clouds: pixels whiter than our sky at this spot are cloud
+    float cm = saturate((min(sc.r, min(sc.g, sc.b)) - min(a.r, min(a.g, a.b)) - 0.03) / 0.15);
+    m *= 1.0 - 0.92 * cm * (1.0 - c11.x);
     return float4(lerp(sc.rgb, a, m), 1.0);
 }
 )HLSL";
@@ -282,7 +285,7 @@ float4 main(float2 uv : TEXCOORD0) : COLOR
     float3 sc0 = tex2D(scene, uv).rgb;
     float mn0 = min(sc0.r, min(sc0.g, sc0.b));
     float sat0 = (max(sc0.r, max(sc0.g, sc0.b)) - mn0) / max(max(sc0.r, max(sc0.g, sc0.b)), 0.001);
-    float cmask = saturate((mn0 - 0.45) / 0.25) * (1.0 - saturate((sat0 - 0.12) / 0.2));
+    float cmask = saturate((mn0 - 0.30) / 0.20) * (1.0 - saturate((sat0 - 0.20) / 0.20));
     amt *= 1.0 - 0.9 * cmask;           // haze does not grey out the clouds
 
     // haze colour = sky colour just above the horizon, same azimuth (+ forward scatter toward the sun)
@@ -1393,7 +1396,7 @@ BOOL WINAPI DllMain(HINSTANCE h, DWORD reason, LPVOID) {
         sprintf(g_ini, "%s\\skyscatter.ini", g_dir);
         char lp[MAX_PATH]; sprintf(lp, "%s\\skyscatter.log", g_dir);
         g_log = fopen(lp, "w");
-        Log("SkyScatter v0.7.0 loaded");
+        Log("SkyScatter v0.7.1 loaded");
     }
     return TRUE;
 }
