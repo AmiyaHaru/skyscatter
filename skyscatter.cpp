@@ -261,13 +261,23 @@ float4 main(float2 uv : TEXCOORD0) : COLOR
     float mBase = c2.w * mH * max(mB, nearH);
     float m = lerp(mBase, mH, c11.x);   // own clouds: replace the game's sky and clouds completely
 
-    float3 a = atmos(v, normalize(c3.xyz), c5.xyz, 1.0);
+    float3 sv = normalize(c3.xyz);
+    float3 a = atmos(v, sv, c5.xyz, 1.0);
     float4 cld = sampleCloud(uv);
     a = lerp(a, cld.rgb, cld.a * c11.x);
-    // keep the game's clouds: pixels whiter than our sky at this spot are cloud
-    float cm = saturate((min(sc.r, min(sc.g, sc.b)) - min(a.r, min(a.g, a.b)) - 0.03) / 0.15);
-    m *= 1.0 - 0.92 * cm * (1.0 - c11.x);
-    return float4(lerp(sc.rgb, a, m), 1.0);
+
+    // grade the game's own sky instead of replacing it: clouds (white) stay untouched and blend
+    // smoothly into the deeper blue, so there is no cut where a cloud crosses the horizon
+    float3 w  = float3(0.30, 0.59, 0.11);
+    float  l  = dot(sc.rgb, w);
+    float3 g  = l + (sc.rgb - l) * 1.25;
+    float  deep = smoothstep(0.03, 0.55, up);
+    g *= lerp(float3(1.0, 1.0, 1.0), float3(0.84, 0.92, 1.0), deep);
+    float  wh = saturate((min(sc.r, min(sc.g, sc.b)) - 0.50) / 0.35);
+    g = lerp(g, sc.rgb, wh);
+    g += (a - atmos(v, sv, c5.xyz, 0.0)) * (1.0 - wh) * saturate(1.0 - c11.x);   // sun glow / twilight only
+    float3 outc = lerp(g, a, c11.x);
+    return float4(lerp(sc.rgb, outc, m), 1.0);
 }
 )HLSL";
 
@@ -1396,7 +1406,7 @@ BOOL WINAPI DllMain(HINSTANCE h, DWORD reason, LPVOID) {
         sprintf(g_ini, "%s\\skyscatter.ini", g_dir);
         char lp[MAX_PATH]; sprintf(lp, "%s\\skyscatter.log", g_dir);
         g_log = fopen(lp, "w");
-        Log("SkyScatter v0.7.1 loaded");
+        Log("SkyScatter v0.8.0 loaded");
     }
     return TRUE;
 }
