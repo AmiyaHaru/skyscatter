@@ -691,6 +691,7 @@ static void DrawOverlay(IDirect3DDevice9* d) {
     IDirect3DSurface9* bb = 0;
     if (FAILED(d->GetBackBuffer(0, 0, D3DBACKBUFFER_TYPE_MONO, &bb)) || !bb) return;
     D3DSURFACE_DESC bd; bb->GetDesc(&bd);
+    g_bbPtr = bb;
 
     if (d != rdev || bd.Width != rW || bd.Height != rH) {
         ReleaseRes();
@@ -931,7 +932,7 @@ typedef HRESULT (WINAPI* SCPresentFn)(IDirect3DSwapChain9*, const RECT*, const R
 
 #define SLOTS 4
 #define DECL(NAME) static int g_n##NAME; static void* g_t##NAME[SLOTS]; static void* g_o##NAME[SLOTS];
-DECL(Present) DECL(Reset) DECL(SetT) DECL(End) DECL(VSC) DECL(SCPresent) DECL(Clear) DECL(SetRT) DECL(DrawP) DECL(DrawIP)
+DECL(Present) DECL(Reset) DECL(SetT) DECL(End) DECL(VSC) DECL(SCPresent) DECL(Clear) DECL(SetRT) DECL(DrawP) DECL(DrawIP) DECL(DrawPUP) DECL(DrawIPUP)
 
 static volatile LONG g_nPresentCalls, g_nSCPresentCalls, g_nEndCalls, g_nSetTCalls, g_nVSCCalls, g_nVscLogged;
 
@@ -940,9 +941,27 @@ static void DiagFrame(IDirect3DDevice9* d) {
     if (f == 1) Log("first Present: dev=%p vtable=%p", (void*)d, (void*)*(void***)d);
 }
 
+// Run the overlay BEFORE the game draws its 2D UI (menus, text) and not after it:
+// the first screen-space (XYZRHW) draw into the backbuffer after the 3D scene triggers it.
+static volatile LONG g_frame, g_ovFrame = -1, g_mainDraws;
+static bool g_inOv, g_onMain;
+static IDirect3DSurface9* g_bbPtr;
+static void RunOverlay(IDirect3DDevice9* d, const char* how) {
+    g_inOv = true; DrawOverlay(d); g_inOv = false; g_ovFrame = g_frame;
+    static int nl = 0; if (nl++ < 6) Log("overlay run via %s (frame %ld, main draws %ld)", how, g_frame, g_mainDraws);
+}
+static void CountDraw(IDirect3DDevice9* d) {
+    if (g_inOv || !g_onMain) return;
+    g_mainDraws++;
+    if (g_ovFrame == g_frame || g_mainDraws < 150) return;
+    DWORD fvf = 0; d->GetFVF(&fvf);
+    if (fvf & D3DFVF_XYZRHW) RunOverlay(d, "early-ui");
+}
+
 template <int N> static HRESULT WINAPI hPresent(IDirect3DDevice9* d, const RECT* a, const RECT* b, HWND c, const RGNDATA* e) {
     DiagFrame(d);
-    DrawOverlay(d);
+    if (g_ovFrame != g_frame) RunOverlay(d, "present");
+    g_frame++; g_mainDraws = 0;
     return ((PresentFn)g_oPresent[N])(d, a, b, c, e);
 }
 template <int N> static HRESULT WINAPI hReset(IDirect3DDevice9* d, D3DPRESENT_PARAMETERS* p) {
@@ -1000,6 +1019,7 @@ template <int N> static HRESULT WINAPI hClear(IDirect3DDevice9* d, DWORD cnt, co
     return ((ClearFn)g_oClear[N])(d, cnt, r, fl, c, z, st);
 }
 template <int N> static HRESULT WINAPI hSetRT(IDirect3DDevice9* d, DWORD idx, IDirect3DSurface9* s) {
+    if (idx == 0 && !g_inOv) g_onMain = (s != 0 && s == g_bbPtr);
     if (SeqOn()) {
         LONG k = InterlockedIncrement(&g_nSeq);
         D3DSURFACE_DESC sd; memset(&sd, 0, sizeof(sd)); if (s) s->GetDesc(&sd);
@@ -1008,6 +1028,7 @@ template <int N> static HRESULT WINAPI hSetRT(IDirect3DDevice9* d, DWORD idx, ID
     return ((SetRTFn)g_oSetRT[N])(d, idx, s);
 }
 template <int N> static HRESULT WINAPI hDrawP(IDirect3DDevice9* d, D3DPRIMITIVETYPE t, UINT sv, UINT pc) {
+    CountDraw(d);
     if (SeqOn()) {
         char b[300]; DescribeState(d, b, sizeof(b));
         if (g_seqW >= 1000) { LONG k = InterlockedIncrement(&g_nSeq); Log("#%ld DRAW type=%d start=%u prims=%u %s", k, (int)t, sv, pc, b); }
@@ -1015,11 +1036,23 @@ template <int N> static HRESULT WINAPI hDrawP(IDirect3DDevice9* d, D3DPRIMITIVET
     return ((DrawPFn)g_oDrawP[N])(d, t, sv, pc);
 }
 template <int N> static HRESULT WINAPI hDrawIP(IDirect3DDevice9* d, D3DPRIMITIVETYPE t, INT bvi, UINT minv, UINT nv, UINT si, UINT pc) {
+    CountDraw(d);
     if (SeqOn()) {
         char b[300]; DescribeState(d, b, sizeof(b));
         if (g_seqW >= 1000) { LONG k = InterlockedIncrement(&g_nSeq); Log("#%ld DRAWI type=%d base=%d minV=%u nV=%u start=%u prims=%u %s", k, (int)t, bvi, minv, nv, si, pc, b); }
     }
     return ((DrawIPFn)g_oDrawIP[N])(d, t, bvi, minv, nv, si, pc);
+}
+
+typedef HRESULT (WINAPI* DrawPUPFn)(IDirect3DDevice9*, D3DPRIMITIVETYPE, UINT, const void*, UINT);
+typedef HRESULT (WINAPI* DrawIPUPFn)(IDirect3DDevice9*, D3DPRIMITIVETYPE, UINT, UINT, UINT, const void*, D3DFORMAT, const void*, UINT);
+template <int N> static HRESULT WINAPI hDrawPUP(IDirect3DDevice9* d, D3DPRIMITIVETYPE t, UINT pc, const void* v, UINT st) {
+    CountDraw(d);
+    return ((DrawPUPFn)g_oDrawPUP[N])(d, t, pc, v, st);
+}
+template <int N> static HRESULT WINAPI hDrawIPUP(IDirect3DDevice9* d, D3DPRIMITIVETYPE t, UINT mv, UINT nv, UINT pc, const void* ix, D3DFORMAT f, const void* v, UINT st) {
+    CountDraw(d);
+    return ((DrawIPUPFn)g_oDrawIPUP[N])(d, t, mv, nv, pc, ix, f, v, st);
 }
 
 static bool AddHook(void* target, void* detour, void** orig, const char* name) {
@@ -1042,7 +1075,7 @@ static void Install##NAME(void* t) { \
     int n = g_n##NAME; \
     if (AddHook(t, det, &g_o##NAME[n], #NAME)) { g_t##NAME[n] = t; g_n##NAME++; } \
 }
-INSTALL(Present) INSTALL(Reset) INSTALL(SetT) INSTALL(End) INSTALL(VSC) INSTALL(SCPresent) INSTALL(Clear) INSTALL(SetRT) INSTALL(DrawP) INSTALL(DrawIP)
+INSTALL(Present) INSTALL(Reset) INSTALL(SetT) INSTALL(End) INSTALL(VSC) INSTALL(SCPresent) INSTALL(Clear) INSTALL(SetRT) INSTALL(DrawP) INSTALL(DrawIP) INSTALL(DrawPUP) INSTALL(DrawIPUP)
 
 static void LogModules() {
     HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPMODULE, GetCurrentProcessId());
@@ -1320,6 +1353,8 @@ static DWORD WINAPI InitThread(LPVOID) {
         InstallSetRT(vt[37]);
         InstallDrawP(vt[81]);
         InstallDrawIP(vt[82]);
+        InstallDrawPUP(vt[83]);
+        InstallDrawIPUP(vt[84]);
         if (!scDone) {
             IDirect3DSwapChain9* sc = 0;
             if (SUCCEEDED(dev->GetSwapChain(0, &sc)) && sc) {
@@ -1358,7 +1393,7 @@ BOOL WINAPI DllMain(HINSTANCE h, DWORD reason, LPVOID) {
         sprintf(g_ini, "%s\\skyscatter.ini", g_dir);
         char lp[MAX_PATH]; sprintf(lp, "%s\\skyscatter.log", g_dir);
         g_log = fopen(lp, "w");
-        Log("SkyScatter v0.6.3 loaded");
+        Log("SkyScatter v0.7.0 loaded");
     }
     return TRUE;
 }
