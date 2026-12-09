@@ -51,8 +51,16 @@ struct Cfg {
     float sunI = 3.f;         // sun intensity
     int   mask = 2;           // 0 = whole screen (debug), 1 = above horizon, 2 = horizon + blue-ish pixels
     int   zUp = 0;            // 0 = world Y is up, 1 = world Z is up
+    int   autoSun = 1;        // 1 = sun position from SimConnect (sim time + lat/lon)
+    float azOff = 0.f;        // degrees, world-frame azimuth offset (+ fine tune)
+    float elOff = 0.f;        // degrees, elevation fine tune
     int   depthMask = 1;      // 1 = only draw where the game's depth buffer is empty (sky)
 } g;
+
+// sun state shared with the SimConnect thread
+static volatile bool g_haveSun;
+static volatile float g_calcEl = 25.f, g_calcAz = 90.f;
+static volatile float g_planeHdg, g_camHdg;
 
 static float F(const char* k, float def) {
     char b[64], d[64]; sprintf(d, "%g", def);
@@ -70,6 +78,9 @@ static void LoadCfg() {
     g.mask     = (int)F("mask_mode", 2);
     g.zUp      = (int)F("world_up_z", 0);
     g.depthMask = (int)F("depth_mask", 1);
+    g.autoSun  = (int)F("auto_sun", 1);
+    g.azOff    = F("azimuth_offset", 0.f);
+    g.elOff    = F("elevation_offset", 0.f);
 }
 
 // ---- camera state from SetTransform ----
@@ -249,17 +260,27 @@ static bool Edge(int vk) {
 }
 // Ctrl+Shift + F10 toggle | F11 mask mode | F12 dump to log | arrows sun | PgUp/PgDn strength
 static void Hotkeys() {
-    bool e9 = Edge(VK_F9), e10 = Edge(VK_F10), e11 = Edge(VK_F11), e12 = Edge(VK_F12);
+    bool e8 = Edge(VK_F8), eHome = Edge(VK_HOME), e9 = Edge(VK_F9), e10 = Edge(VK_F10), e11 = Edge(VK_F11), e12 = Edge(VK_F12);
     if (!(Down(VK_CONTROL) && Down(VK_SHIFT))) return;
+    if (e8) g.autoSun = !g.autoSun;
+    if (eHome) {  // look straight ahead in the cockpit, then press: aligns world azimuth to true heading
+        float d = g_camHdg - g_planeHdg;
+        while (d < 0.f) d += 360.f;
+        g.azOff = fmodf(d, 360.f);
+        Log("CALIBRATE: camHdg=%.1f planeHdg=%.1f -> azimuth_offset=%.1f (put in ini)", g_camHdg, g_planeHdg, g.azOff);
+    }
     if (e9) g.depthMask = !g.depthMask;
     if (e10) g.enabled = !g.enabled;
     if (e11) g.mask = (g.mask + 1) % 3;
     if (e12) Log("DUMP enabled=%d strength=%.2f sun_elev=%.1f sun_azim=%.1f mask_mode=%d world_up_z=%d",
                  g.enabled, g.strength, g.sunElev, g.sunAzim, g.mask, g.zUp);
-    if (Down(VK_UP))    g.sunElev = Clamp(g.sunElev + 0.3f, -30.f, 90.f);
-    if (Down(VK_DOWN))  g.sunElev = Clamp(g.sunElev - 0.3f, -30.f, 90.f);
-    if (Down(VK_RIGHT)) g.sunAzim = fmodf(g.sunAzim + 0.6f + 360.f, 360.f);
-    if (Down(VK_LEFT))  g.sunAzim = fmodf(g.sunAzim - 0.6f + 360.f, 360.f);
+    bool au = g.autoSun && g_haveSun;
+    float* pEl = au ? &g.elOff : &g.sunElev;
+    float* pAz = au ? &g.azOff : &g.sunAzim;
+    if (Down(VK_UP))    *pEl = Clamp(*pEl + 0.3f, -90.f, 90.f);
+    if (Down(VK_DOWN))  *pEl = Clamp(*pEl - 0.3f, -90.f, 90.f);
+    if (Down(VK_RIGHT)) *pAz = fmodf(*pAz + 0.6f + 360.f, 360.f);
+    if (Down(VK_LEFT))  *pAz = fmodf(*pAz - 0.6f + 360.f, 360.f);
     if (Down(VK_PRIOR)) g.strength = Clamp(g.strength + 0.01f, 0.f, 1.f);
     if (Down(VK_NEXT))  g.strength = Clamp(g.strength - 0.01f, 0.f, 1.f);
 }
@@ -287,7 +308,11 @@ static void DrawOverlay(IDirect3DDevice9* d) {
     Norm(right); Norm(up); Norm(fwd);
     float tanX = 1.f / g_proj._11, tanY = 1.f / g_proj._22;
 
-    float e = g.sunElev * 0.0174533f, a = g.sunAzim * 0.0174533f, ce = cosf(e);
+    g_camHdg = (g.zUp ? atan2f(fwd[0], fwd[1]) : atan2f(fwd[0], fwd[2])) * 57.29578f;
+    if (g_camHdg < 0.f) g_camHdg += 360.f;
+    float elDeg = g.sunElev, azDeg = g.sunAzim;
+    if (g.autoSun && g_haveSun) { elDeg = g_calcEl + g.elOff; azDeg = g_calcAz + g.azOff; }
+    float e = elDeg * 0.0174533f, a = azDeg * 0.0174533f, ce = cosf(e);
     float sun[3], wup[3];
     if (g.zUp) { sun[0] = ce * sinf(a); sun[1] = ce * cosf(a); sun[2] = sinf(e); wup[0] = 0; wup[1] = 0; wup[2] = 1; }
     else       { sun[0] = ce * sinf(a); sun[1] = sinf(e); sun[2] = ce * cosf(a); wup[0] = 0; wup[1] = 1; wup[2] = 0; }
@@ -511,6 +536,114 @@ static DWORD WINAPI StatsThread(LPVOID) {
     return 0;
 }
 
+// ---- SimConnect (loaded dynamically; no SDK needed) -> real sun position ----
+typedef HRESULT (WINAPI* SC_OpenFn)(HANDLE*, const char*, HWND, DWORD, HANDLE, DWORD);
+typedef HRESULT (WINAPI* SC_CloseFn)(HANDLE);
+typedef HRESULT (WINAPI* SC_AddFn)(HANDLE, DWORD, const char*, const char*, DWORD, float, DWORD);
+typedef HRESULT (WINAPI* SC_ReqFn)(HANDLE, DWORD, DWORD, DWORD, DWORD, DWORD, DWORD, DWORD, DWORD);
+typedef HRESULT (WINAPI* SC_NextFn)(HANDLE, void**, DWORD*);
+
+static HMODULE LoadSimConnect() {
+    HMODULE m = LoadLibraryA("SimConnect.dll");
+    if (m) { Log("SimConnect.dll loaded via default search"); return m; }
+    Log("SimConnect.dll default search failed (err %lu), looking in WinSxS", GetLastError());
+    char win[MAX_PATH]; GetWindowsDirectoryA(win, MAX_PATH);
+    char pat[MAX_PATH]; _snprintf(pat, MAX_PATH, "%s\\WinSxS\\x86_microsoft.flightsimulator.simconnect*", win);
+    WIN32_FIND_DATAA fd; char best[MAX_PATH] = "";
+    HANDLE h = FindFirstFileA(pat, &fd);
+    if (h != INVALID_HANDLE_VALUE) {
+        do { if (strcmp(fd.cFileName, best) > 0) strcpy(best, fd.cFileName); } while (FindNextFileA(h, &fd));
+        FindClose(h);
+    }
+    if (!best[0]) { Log("no WinSxS simconnect folder found"); return 0; }
+    char path[MAX_PATH]; _snprintf(path, MAX_PATH, "%s\\WinSxS\\%s\\SimConnect.dll", win, best);
+    m = LoadLibraryA(path);
+    Log("LoadLibrary(%s) -> %p (err %lu)", path, (void*)m, m ? 0 : GetLastError());
+    return m;
+}
+
+// NOAA solar position. day = day of year, hrs = UTC hours, lat/lon degrees (east +).
+static void SunPos(double day, double hrs, double lat, double lon, double* el, double* az) {
+    const double PI = 3.14159265358979;
+    double gam = 2.0 * PI / 365.0 * (day - 1.0 + (hrs - 12.0) / 24.0);
+    double eq = 229.18 * (0.000075 + 0.001868 * cos(gam) - 0.032077 * sin(gam) - 0.014615 * cos(2 * gam) - 0.040849 * sin(2 * gam));
+    double dec = 0.006918 - 0.399912 * cos(gam) + 0.070257 * sin(gam) - 0.006758 * cos(2 * gam) + 0.000907 * sin(2 * gam)
+               - 0.002697 * cos(3 * gam) + 0.00148 * sin(3 * gam);
+    double tst = hrs * 60.0 + eq + 4.0 * lon;
+    double ha = tst / 4.0 - 180.0;
+    double la = lat * PI / 180.0;
+    double cz = sin(la) * sin(dec) + cos(la) * cos(dec) * cos(ha * PI / 180.0);
+    if (cz > 1) cz = 1; if (cz < -1) cz = -1;
+    double z = acos(cz), sz = sin(z);
+    *el = 90.0 - z * 180.0 / PI;
+    if (sz < 1e-6) { *az = 180.0; return; }
+    double c = (sin(la) * cz - sin(dec)) / (cos(la) * sz);
+    if (c > 1) c = 1; if (c < -1) c = -1;
+    double a = acos(c) * 180.0 / PI;
+    *az = (ha > 0) ? fmod(a + 180.0, 360.0) : fmod(540.0 - a, 360.0);
+}
+
+static DWORD WINAPI SimThread(LPVOID) {
+    HANDLE h = 0;
+    SC_OpenFn pOpen = 0; SC_CloseFn pClose = 0; SC_AddFn pAdd = 0; SC_ReqFn pReq = 0; SC_NextFn pNext = 0;
+    int fails = 0, updates = 0;
+    for (;;) {
+        if (!h) {
+            if (!pOpen) {
+                HMODULE m = LoadSimConnect();
+                if (m) {
+                    pOpen  = (SC_OpenFn)GetProcAddress(m, "SimConnect_Open");
+                    pClose = (SC_CloseFn)GetProcAddress(m, "SimConnect_Close");
+                    pAdd   = (SC_AddFn)GetProcAddress(m, "SimConnect_AddToDataDefinition");
+                    pReq   = (SC_ReqFn)GetProcAddress(m, "SimConnect_RequestDataOnSimObject");
+                    pNext  = (SC_NextFn)GetProcAddress(m, "SimConnect_GetNextDispatch");
+                    Log("SimConnect exports: open=%p close=%p add=%p req=%p next=%p",
+                        (void*)pOpen, (void*)pClose, (void*)pAdd, (void*)pReq, (void*)pNext);
+                    if (!pOpen || !pAdd || !pReq || !pNext) pOpen = 0;
+                }
+                if (!pOpen) { if (fails++ < 3) Log("SimConnect unavailable, retrying"); Sleep(5000); continue; }
+            }
+            HRESULT hr = pOpen(&h, "SkyScatter", 0, 0, 0, 0);
+            if (FAILED(hr) || !h) { h = 0; if (fails++ < 3) Log("SimConnect_Open failed 0x%08x, retrying", (unsigned)hr); Sleep(3000); continue; }
+            const char* names[5] = { "ZULU TIME", "ZULU DAY OF YEAR", "PLANE LATITUDE", "PLANE LONGITUDE", "PLANE HEADING DEGREES TRUE" };
+            const char* units[5] = { "seconds", "number", "degrees", "degrees", "degrees" };
+            for (int i = 0; i < 5; i++) {
+                HRESULT r = pAdd(h, 1, names[i], units[i], 4 /*FLOAT64*/, 0.0f, 0xFFFFFFFF);
+                if (FAILED(r)) Log("AddToDataDefinition %s failed 0x%08x", names[i], (unsigned)r);
+            }
+            HRESULT r = pReq(h, 1, 1, 0 /*user aircraft*/, 4 /*PERIOD_SECOND*/, 0, 0, 0, 0);
+            Log("SimConnect connected, request -> 0x%08x", (unsigned)r);
+        }
+        void* pd = 0; DWORD cb = 0;
+        int got = 0;
+        while (SUCCEEDED(pNext(h, &pd, &cb)) && pd) {
+            got++;
+            DWORD* hd = (DWORD*)pd;       // dwSize, dwVersion, dwID
+            DWORD id = hd[2];
+            if (id == 8 /*SIMOBJECT_DATA*/ && hd[3] == 1) {
+                double v[5];
+                memcpy(v, (BYTE*)pd + 40, sizeof(v));
+                double el, az;
+                SunPos(v[1], v[0] / 3600.0, v[2], v[3], &el, &az);
+                g_calcEl = (float)el; g_calcAz = (float)az; g_planeHdg = (float)v[4]; g_haveSun = true;
+                if (updates == 0 || updates % 10 == 0)
+                    Log("sun: zulu=%.0fs day=%.0f lat=%.3f lon=%.3f -> el=%.1f az=%.1f | planeHdg=%.1f camHdg=%.1f",
+                        v[0], v[1], v[2], v[3], el, az, v[4], (float)g_camHdg);
+                updates++;
+            } else if (id == 1) {
+                Log("SimConnect exception id=%lu", (unsigned long)hd[3]);
+            } else if (id == 3) {
+                Log("SimConnect: sim quit");
+                if (pClose) pClose(h);
+                h = 0; g_haveSun = false;
+                break;
+            }
+        }
+        Sleep(got ? 20 : 200);
+    }
+    return 0;
+}
+
 static DWORD WINAPI InitThread(LPVOID) {
     LoadCfg();
     Log("config: enabled=%d strength=%.2f sun_elev=%.1f sun_azim=%.1f mask=%d zUp=%d",
@@ -583,6 +716,7 @@ static DWORD WINAPI InitThread(LPVOID) {
     Log("init done: hooks Present=%d Reset=%d SetT=%d End=%d VSC=%d SCPresent=%d",
         g_nPresent, g_nReset, g_nSetT, g_nEnd, g_nVSC, g_nSCPresent);
     CreateThread(0, 0, StatsThread, 0, 0, 0);
+    CreateThread(0, 0, SimThread, 0, 0, 0);
     return 0;
 }
 
@@ -603,7 +737,7 @@ BOOL WINAPI DllMain(HINSTANCE h, DWORD reason, LPVOID) {
         sprintf(g_ini, "%s\\skyscatter.ini", g_dir);
         char lp[MAX_PATH]; sprintf(lp, "%s\\skyscatter.log", g_dir);
         g_log = fopen(lp, "w");
-        Log("SkyScatter v0.1.5 loaded");
+        Log("SkyScatter v0.2.0 loaded");
     }
     return TRUE;
 }
