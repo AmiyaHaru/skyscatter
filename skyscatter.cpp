@@ -203,9 +203,12 @@ float4 main(float2 uv : TEXCOORD0) : COLOR
     float hor  = smoothstep(-0.03, 0.02, up);
     float blue = saturate((sc.b - sc.r) * 4.0 + 0.1);
 
-    float mH = lerp(1.0, hor,  step(0.5, c4.w));
+    // c4.z = 1 when the depth test already restricts us to real sky pixels:
+    // then pixels below the geometric horizon (horizon dip at altitude) are sky too -> cover them
+    float mH = lerp(1.0, hor,  step(0.5, c4.w) * (1.0 - c4.z));
     float mB = lerp(1.0, blue, step(1.5, c4.w));
-    float m  = c2.w * mH * mB;
+    float nearH = (1.0 - smoothstep(0.0, 0.07, up)) * c4.z;   // near the horizon replace fully (no seam)
+    float m  = c2.w * mH * max(mB, nearH);
 
     float3 a = atmos(v, normalize(c3.xyz), c5.xyz, 1.0);
     return float4(lerp(sc.rgb, a, m), 1.0);
@@ -227,7 +230,7 @@ float4 main(float2 uv : TEXCOORD0) : COLOR
     // haze colour = sky colour just above the horizon, same azimuth (+ forward scatter toward the sun)
     float3 hz = v - up * vy;
     hz = hz / max(length(hz), 0.001);
-    float3 vh  = normalize(hz + up * 0.04);
+    float3 vh  = normalize(hz + up * 0.015);
     float3 col = atmos(vh, normalize(c3.xyz), up, 0.25);
     return float4(col, amt);
 }
@@ -387,6 +390,7 @@ static void DrawOverlay(IDirect3DDevice9* d) {
     d->GetDepthStencilSurface(&oldDS);
     bool useDepth = g.depthMask && oldDS != 0;
     float qz = useDepth ? 1.0f : 0.0f;
+    K[4][2] = useDepth ? 1.0f : 0.0f;
     bool doHaze = useDepth && g.hazeOn && g.hazeStrength > 0.001f && rPS2 != 0;
     float z0 = 1.0f;
     if (doHaze) {
@@ -833,7 +837,7 @@ BOOL WINAPI DllMain(HINSTANCE h, DWORD reason, LPVOID) {
         sprintf(g_ini, "%s\\skyscatter.ini", g_dir);
         char lp[MAX_PATH]; sprintf(lp, "%s\\skyscatter.log", g_dir);
         g_log = fopen(lp, "w");
-        Log("SkyScatter v0.3.0 loaded");
+        Log("SkyScatter v0.3.1 loaded");
     }
     return TRUE;
 }
