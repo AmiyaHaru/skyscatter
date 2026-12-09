@@ -20,27 +20,32 @@ jobs:
       - name: Build DLL
         shell: cmd
         run: cl /nologo /LD /O2 /EHsc /MT /Iminhook\include skyscatter.cpp minhook\src\buffer.c minhook\src\hook.c minhook\src\trampoline.c minhook\src\hde\hde32.c user32.lib /Fe:skyscatter.dll
-      - name: Check pixel shader compiles (fxc ps_2_b)
+      - name: Check pixel shaders compile (fxc ps_2_b)
         shell: pwsh
         run: |
           $src = Get-Content skyscatter.cpp -Raw
-          if ($src -notmatch '(?s)R"HLSL\((.*?)\)HLSL"') { throw "shader not found" }
-          Set-Content -Path sky.hlsl -Value $Matches[1] -Encoding ascii
+          $m = [regex]::Matches($src, '(?s)R"HLSL\((.*?)\)HLSL"')
+          if ($m.Count -ne 3) { throw "expected 3 shader strings (common, sky, haze), got $($m.Count)" }
+          $common = $m[0].Groups[1].Value
+          Set-Content -Path sky.hlsl  -Value ($common + $m[1].Groups[1].Value) -Encoding ascii
+          Set-Content -Path haze.hlsl -Value ($common + $m[2].Groups[1].Value) -Encoding ascii
           $fxc = (Get-Command fxc.exe -ErrorAction SilentlyContinue).Source
           if (-not $fxc) {
             $fxc = Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\bin" -Recurse -Filter fxc.exe |
                    Where-Object { $_.FullName -like "*\x86\*" } | Select-Object -First 1 -ExpandProperty FullName
           }
           Write-Host "fxc = $fxc"
-          & $fxc /nologo /T ps_2_b /E main /Fo sky.cso sky.hlsl
-          if ($LASTEXITCODE -ne 0) { exit 1 }
+          foreach ($n in "sky","haze") {
+            & $fxc /nologo /T ps_2_b /E main /Fo "$n.cso" "$n.hlsl"
+            if ($LASTEXITCODE -ne 0) { exit 1 }
+          }
       - name: Verify 32-bit
         shell: cmd
         run: dumpbin /headers skyscatter.dll | findstr /C:"machine"
       - name: Build installer
         shell: pwsh
         run: |
-          $v = "0.2.0"
+          $v = "0.3.0"
           if ($env:GITHUB_REF -like "refs/tags/v*") { $v = $env:GITHUB_REF_NAME.TrimStart("v") }
           $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
           if (-not (Test-Path $iscc)) { choco install innosetup -y --no-progress }

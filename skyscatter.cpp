@@ -54,6 +54,12 @@ struct Cfg {
     int   autoSun = 1;        // 1 = sun position from SimConnect (sim time + lat/lon)
     float azOff = 0.f;        // degrees, world-frame azimuth offset (+ fine tune)
     float elOff = 0.f;        // degrees, elevation fine tune
+    int   hazeOn = 1;         // distance haze on terrain (needs depth_mask)
+    float hazeStrength = 1.f;
+    float hazeDensity = 0.8f; // multiplies extinction (1/visibility)
+    float hazeMax = 0.9f;     // max haze opacity
+    float hazeMinDist = 150.f;// metres: nearer pixels (cockpit, own aircraft) get no haze
+    float hazeZ0 = 0.f;       // >0 overrides the auto-computed depth plane
     int   depthMask = 1;      // 1 = only draw where the game's depth buffer is empty (sky)
 } g;
 
@@ -61,6 +67,7 @@ struct Cfg {
 static volatile bool g_haveSun;
 static volatile float g_calcEl = 25.f, g_calcAz = 90.f;
 static volatile float g_planeHdg, g_camHdg;
+static volatile float g_altAGL = 1500.f, g_vis = 40000.f;
 
 static float F(const char* k, float def) {
     char b[64], d[64]; sprintf(d, "%g", def);
@@ -78,6 +85,12 @@ static void LoadCfg() {
     g.mask     = (int)F("mask_mode", 2);
     g.zUp      = (int)F("world_up_z", 0);
     g.depthMask = (int)F("depth_mask", 1);
+    g.hazeOn   = (int)F("haze_on", 1);
+    g.hazeStrength = F("haze_strength", 1.f);
+    g.hazeDensity  = F("haze_density", 0.8f);
+    g.hazeMax  = F("haze_max", 0.9f);
+    g.hazeMinDist = F("haze_min_dist", 150.f);
+    g.hazeZ0   = F("haze_z0", 0.f);
     g.autoSun  = (int)F("auto_sun", 1);
     g.azOff    = F("azimuth_offset", 0.f);
     g.elOff    = F("elevation_offset", 0.f);
@@ -117,7 +130,7 @@ static void OnTransform(D3DTRANSFORMSTATETYPE t, const D3DMATRIX* m) {
 }
 
 // ---- shader ----
-static const char* kPS = R"HLSL(
+static const char* kCommon = R"HLSL(
 sampler2D scene : register(s0);
 float4 c0 : register(c0); // fwd.xyz, tanHalfX
 float4 c1 : register(c1); // right.xyz, tanHalfY
@@ -125,6 +138,7 @@ float4 c2 : register(c2); // camUp.xyz, strength
 float4 c3 : register(c3); // sunDir.xyz, sunIntensity
 float4 c4 : register(c4); // haze, exposure, -, maskMode
 float4 c5 : register(c5); // worldUp.xyz
+float4 c6 : register(c6); // altAGL(m), beta(1/m), hazeMax, hazeStrength
 
 float3 skyGrad(float h)
 {
@@ -138,7 +152,7 @@ float3 skyGrad(float h)
     return c;
 }
 
-float3 atmos(float3 v, float3 s, float3 up)
+float3 atmos(float3 v, float3 s, float3 up, float sunAmt)
 {
     float h   = saturate(dot(v, up));
     float sy  = dot(s, up);
@@ -169,13 +183,16 @@ float3 atmos(float3 v, float3 s, float3 up)
     float ang2 = 2.0 * (1.0 - raw);
     float g = exp(-ang2 * 6.0) * 0.10 + exp(-ang2 * 45.0) * 0.35 + exp(-ang2 * 900.0) * 0.9;
     float3 sc = lerp(float3(1.0, 0.60, 0.30), float3(1.0, 0.97, 0.90), saturate(sy * 3.0));
-    c += sc * (g * (c3.w / 3.0) * saturate(sy * 8.0 + 0.4));
+    c += sc * (g * (c3.w / 3.0) * saturate(sy * 8.0 + 0.4) * sunAmt);
     float disc = smoothstep(0.99985, 0.99992, raw);
-    c = lerp(c, float3(1.0, 1.0, 0.97), disc * saturate(sy * 20.0 + 0.2));
+    c = lerp(c, float3(1.0, 1.0, 0.97), disc * sunAmt * saturate(sy * 20.0 + 0.2));
 
     return saturate(c * c4.y);
 }
 
+)HLSL";
+
+static const char* kSkyMain = R"HLSL(
 float4 main(float2 uv : TEXCOORD0) : COLOR
 {
     float4 sc = tex2D(scene, uv);
@@ -190,27 +207,57 @@ float4 main(float2 uv : TEXCOORD0) : COLOR
     float mB = lerp(1.0, blue, step(1.5, c4.w));
     float m  = c2.w * mH * mB;
 
-    float3 a = atmos(v, normalize(c3.xyz), c5.xyz);
+    float3 a = atmos(v, normalize(c3.xyz), c5.xyz, 1.0);
     return float4(lerp(sc.rgb, a, m), 1.0);
 }
 )HLSL";
 
+static const char* kHazeMain = R"HLSL(
+float4 main(float2 uv : TEXCOORD0) : COLOR
+{
+    float2 n  = float2(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0);
+    float3 v  = normalize(c0.xyz + n.x * c0.w * c1.xyz + n.y * c1.w * c2.xyz);
+    float3 up = c5.xyz;
+    float  vy = dot(v, up);
+
+    // flat-earth distance to the ground along this ray; rays at/above the horizon -> very far
+    float d   = c6.x / (max(-vy, 0.0) + 0.0015);
+    float amt = min(1.0 - exp(-d * c6.y), c6.z) * c6.w;
+
+    // haze colour = sky colour just above the horizon, same azimuth (+ forward scatter toward the sun)
+    float3 hz = v - up * vy;
+    hz = hz / max(length(hz), 0.001);
+    float3 vh  = normalize(hz + up * 0.04);
+    float3 col = atmos(vh, normalize(c3.xyz), up, 0.25);
+    return float4(col, amt);
+}
+)HLSL";
+
 static ID3DXBuffer* g_psBuf;
-static ID3DXBuffer* CompilePS() {
-    for (int v = 43; v >= 24; --v) {
+static ID3DXBuffer* g_psBuf2;
+static ID3DXBuffer* CompileSrc(const char* mainSrc, const char* tag) {
+    size_t la = strlen(kCommon), lb = strlen(mainSrc);
+    char* src = (char*)malloc(la + lb + 1);
+    memcpy(src, kCommon, la);
+    memcpy(src + la, mainSrc, lb + 1);
+    ID3DXBuffer* result = 0;
+    bool tried = false;
+    for (int v = 43; v >= 24 && !tried; --v) {
         char n[32]; sprintf(n, "d3dx9_%d.dll", v);
         HMODULE m = LoadLibraryA(n);
         if (!m) continue;
         D3DXCompileShaderFn fn = (D3DXCompileShaderFn)GetProcAddress(m, "D3DXCompileShader");
         if (!fn) continue;
+        tried = true;
         ID3DXBuffer *code = 0, *err = 0;
-        HRESULT hr = fn(kPS, (UINT)strlen(kPS), 0, 0, "main", "ps_2_b", 0, &code, &err, 0);
-        if (SUCCEEDED(hr) && code) { Log("shader compiled with %s", n); return code; }
-        if (err) { Log("shader error (%s): %s", n, (const char*)err->GetBufferPointer()); err->Release(); }
-        return 0;
+        HRESULT hr = fn(src, (UINT)(la + lb), 0, 0, "main", "ps_2_b", 0, &code, &err, 0);
+        if (SUCCEEDED(hr) && code) { Log("shader '%s' compiled with %s", tag, n); result = code; }
+        else if (err) { Log("shader '%s' error (%s): %s", tag, n, (const char*)err->GetBufferPointer()); }
+        if (err) err->Release();
     }
-    Log("no d3dx9_xx.dll found");
-    return 0;
+    if (!tried) Log("no d3dx9_xx.dll found");
+    free(src);
+    return result;
 }
 
 // ---- per-device resources ----
@@ -218,6 +265,7 @@ static IDirect3DDevice9*      rdev;
 static IDirect3DTexture9*     rTex;
 static IDirect3DSurface9*     rTexSurf;
 static IDirect3DPixelShader9* rPS;
+static IDirect3DPixelShader9* rPS2;
 static IDirect3DStateBlock9*  rSB;
 static UINT rW, rH;
 static bool g_failed;
@@ -225,7 +273,7 @@ static bool g_failed;
 #define REL(p) do { if (p) { (p)->Release(); (p) = 0; } } while (0)
 
 static void ReleaseRes() {
-    REL(rSB); REL(rPS); REL(rTexSurf); REL(rTex);
+    REL(rSB); REL(rPS); REL(rPS2); REL(rTexSurf); REL(rTex);
     rdev = 0; rW = rH = 0;
 }
 static bool CreateRes(IDirect3DDevice9* d, const D3DSURFACE_DESC& bd) {
@@ -233,10 +281,15 @@ static bool CreateRes(IDirect3DDevice9* d, const D3DSURFACE_DESC& bd) {
                                   D3DPOOL_DEFAULT, &rTex, 0);
     if (FAILED(hr)) { Log("CreateTexture failed 0x%08x fmt=%d", (unsigned)hr, (int)bd.Format); ReleaseRes(); return false; }
     rTex->GetSurfaceLevel(0, &rTexSurf);
-    if (!g_psBuf) g_psBuf = CompilePS();
+    if (!g_psBuf)  g_psBuf  = CompileSrc(kSkyMain, "sky");
+    if (!g_psBuf2) g_psBuf2 = CompileSrc(kHazeMain, "haze");
     if (!g_psBuf) { ReleaseRes(); return false; }
     hr = d->CreatePixelShader((const DWORD*)g_psBuf->GetBufferPointer(), &rPS);
     if (FAILED(hr)) { Log("CreatePixelShader failed 0x%08x", (unsigned)hr); ReleaseRes(); return false; }
+    if (g_psBuf2) {
+        hr = d->CreatePixelShader((const DWORD*)g_psBuf2->GetBufferPointer(), &rPS2);
+        if (FAILED(hr)) { Log("CreatePixelShader(haze) failed 0x%08x", (unsigned)hr); rPS2 = 0; }
+    }
     hr = d->CreateStateBlock(D3DSBT_ALL, &rSB);
     if (FAILED(hr)) { Log("CreateStateBlock failed 0x%08x", (unsigned)hr); ReleaseRes(); return false; }
     rdev = d; rW = bd.Width; rH = bd.Height;
@@ -260,8 +313,9 @@ static bool Edge(int vk) {
 }
 // Ctrl+Shift + F10 toggle | F11 mask mode | F12 dump to log | arrows sun | PgUp/PgDn strength
 static void Hotkeys() {
-    bool e8 = Edge(VK_F8), eHome = Edge(VK_HOME), e9 = Edge(VK_F9), e10 = Edge(VK_F10), e11 = Edge(VK_F11), e12 = Edge(VK_F12);
+    bool e7 = Edge(VK_F7), e8 = Edge(VK_F8), eHome = Edge(VK_HOME), e9 = Edge(VK_F9), e10 = Edge(VK_F10), e11 = Edge(VK_F11), e12 = Edge(VK_F12);
     if (!(Down(VK_CONTROL) && Down(VK_SHIFT))) return;
+    if (e7) g.hazeOn = !g.hazeOn;
     if (e8) g.autoSun = !g.autoSun;
     if (eHome) {  // look straight ahead in the cockpit, then press: aligns world azimuth to true heading
         float d = g_camHdg - g_planeHdg;
@@ -317,13 +371,14 @@ static void DrawOverlay(IDirect3DDevice9* d) {
     if (g.zUp) { sun[0] = ce * sinf(a); sun[1] = ce * cosf(a); sun[2] = sinf(e); wup[0] = 0; wup[1] = 0; wup[2] = 1; }
     else       { sun[0] = ce * sinf(a); sun[1] = sinf(e); sun[2] = ce * cosf(a); wup[0] = 0; wup[1] = 1; wup[2] = 0; }
 
-    float K[6][4] = {
+    float K[7][4] = {
         { fwd[0],   fwd[1],   fwd[2],   tanX },
         { right[0], right[1], right[2], tanY },
         { up[0],    up[1],    up[2],    g.strength },
         { sun[0],   sun[1],   sun[2],   g.sunI },
         { g.haze,   g.exposure, 0.f,    (float)g.mask },
         { wup[0],   wup[1],   wup[2],   0.f },
+        { Clamp(g_altAGL, 30.f, 20000.f), 3.0f / Clamp(g_vis, 4000.f, 120000.f) * g.hazeDensity, g.hazeMax, g.hazeStrength },
     };
 
     rSB->Capture();
@@ -332,6 +387,21 @@ static void DrawOverlay(IDirect3DDevice9* d) {
     d->GetDepthStencilSurface(&oldDS);
     bool useDepth = g.depthMask && oldDS != 0;
     float qz = useDepth ? 1.0f : 0.0f;
+    bool doHaze = useDepth && g.hazeOn && g.hazeStrength > 0.001f && rPS2 != 0;
+    float z0 = 1.0f;
+    if (doHaze) {
+        float A = g_proj._33, B = g_proj._43;
+        z0 = (g.hazeZ0 > 0.f) ? g.hazeZ0 : (A + B / g.hazeMinDist);
+        if (!(z0 > 0.f && z0 < 1.f)) doHaze = false;
+        static bool logged;
+        if (!logged) {
+            logged = true;
+            float nr = (A != 0.f) ? -B / A : 0.f, fr = (A != 1.f) ? A * nr / (A - 1.f) : 0.f;
+            Log("haze plane: _33=%g _43=%g near=%g far=%g z0=%g enabled=%d", A, B, nr, fr, z0, (int)doHaze);
+            D3DSURFACE_DESC dd; IDirect3DSurface9* ds = oldDS;
+            if (ds && SUCCEEDED(ds->GetDesc(&dd))) Log("depth surface %ux%u fmt=%d", dd.Width, dd.Height, (int)dd.Format);
+        }
+    }
 
     if (SUCCEEDED(d->StretchRect(bb, 0, rTexSurf, 0, D3DTEXF_NONE))) {
         d->SetRenderTarget(0, bb);
@@ -359,7 +429,7 @@ static void DrawOverlay(IDirect3DDevice9* d) {
         d->SetTexture(0, rTex);
         d->SetVertexShader(0);
         d->SetPixelShader(rPS);
-        d->SetPixelShaderConstantF(0, &K[0][0], 6);
+        d->SetPixelShaderConstantF(0, &K[0][0], 7);
         d->SetFVF(D3DFVF_XYZRHW | D3DFVF_TEX1);
 
         float w = (float)bd.Width, h = (float)bd.Height;
@@ -369,6 +439,22 @@ static void DrawOverlay(IDirect3DDevice9* d) {
             { -0.5f, h-0.5f, qz, 1.f, 0.f, 1.f },
             { w-0.5f, h-0.5f, qz, 1.f, 1.f, 1.f },
         };
+        if (doHaze) {   // distance haze: only where the depth buffer is farther than z0 (terrain, not cockpit)
+            Vtx hq[4]; memcpy(hq, q, sizeof(q));
+            for (int i = 0; i < 4; i++) hq[i].z = z0;
+            d->SetRenderState(D3DRS_ZFUNC, D3DCMP_LESS);
+            d->SetRenderState(D3DRS_BLENDOP, D3DBLENDOP_ADD);
+            d->SetRenderState(D3DRS_SEPARATEALPHABLENDENABLE, FALSE);
+            d->SetRenderState(D3DRS_SRCBLEND, D3DBLEND_SRCALPHA);
+            d->SetRenderState(D3DRS_DESTBLEND, D3DBLEND_INVSRCALPHA);
+            d->SetRenderState(D3DRS_ALPHABLENDENABLE, TRUE);
+            d->SetPixelShader(rPS2);
+            d->DrawPrimitiveUP(D3DPT_TRIANGLESTRIP, 2, hq, sizeof(Vtx));
+            d->SetRenderState(D3DRS_ALPHABLENDENABLE, FALSE);
+            d->SetRenderState(D3DRS_ZFUNC, D3DCMP_LESSEQUAL);
+            d->SetPixelShader(rPS);
+        }
+        // sky pass last: opaque, only depth==1 pixels, samples the pre-haze copy so it also undoes haze on sky/clouds
         d->DrawPrimitiveUP(D3DPT_TRIANGLESTRIP, 2, q, sizeof(Vtx));
     }
 
@@ -613,6 +699,10 @@ static DWORD WINAPI SimThread(LPVOID) {
             }
             HRESULT r = pReq(h, 1, 1, 0 /*user aircraft*/, 4 /*PERIOD_SECOND*/, 0, 0, 0, 0);
             Log("SimConnect connected, request -> 0x%08x", (unsigned)r);
+            pAdd(h, 2, "PLANE ALT ABOVE GROUND", "meters", 4, 0.0f, 0xFFFFFFFF);
+            pAdd(h, 2, "AMBIENT VISIBILITY", "meters", 4, 0.0f, 0xFFFFFFFF);
+            r = pReq(h, 2, 2, 0, 4, 0, 0, 0, 0);
+            Log("SimConnect haze request -> 0x%08x", (unsigned)r);
         }
         void* pd = 0; DWORD cb = 0;
         int got = 0;
@@ -630,6 +720,12 @@ static DWORD WINAPI SimThread(LPVOID) {
                     Log("sun: zulu=%.0fs day=%.0f lat=%.3f lon=%.3f -> el=%.1f az=%.1f | planeHdg=%.1f camHdg=%.1f",
                         v[0], v[1], v[2], v[3], el, az, v[4], (float)g_camHdg);
                 updates++;
+            } else if (id == 8 && hd[3] == 2 && hd[0] >= 40 + 16) {
+                double v[2]; memcpy(v, (BYTE*)pd + 40, sizeof(v));
+                g_altAGL = (float)v[0];
+                if (v[1] > 100.0) g_vis = (float)v[1];
+                static int hl = 0;
+                if (hl++ % 10 == 0) Log("haze inputs: altAGL=%.0f m  visibility=%.0f m", v[0], v[1]);
             } else if (id == 1) {
                 Log("SimConnect exception id=%lu", (unsigned long)hd[3]);
             } else if (id == 3) {
@@ -737,7 +833,7 @@ BOOL WINAPI DllMain(HINSTANCE h, DWORD reason, LPVOID) {
         sprintf(g_ini, "%s\\skyscatter.ini", g_dir);
         char lp[MAX_PATH]; sprintf(lp, "%s\\skyscatter.log", g_dir);
         g_log = fopen(lp, "w");
-        Log("SkyScatter v0.2.0 loaded");
+        Log("SkyScatter v0.3.0 loaded");
     }
     return TRUE;
 }
