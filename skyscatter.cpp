@@ -894,7 +894,8 @@ template <int N> static HRESULT WINAPI hSCPresent(IDirect3DSwapChain9* sc, const
 
 // ---- draw-call sequence log (one frame, to locate where the sky is drawn) ----
 static volatile LONG g_nSeq;
-static bool SeqOn() { return g_nPresentCalls == 300 && g_nSeq < 260; }
+static bool SeqOn() { return g_nPresentCalls == 300 && g_nSeq < 700; }
+static UINT g_seqW;
 
 static void DescribeState(IDirect3DDevice9* d, char* buf, size_t n) {
     IDirect3DSurface9* rt = 0; D3DSURFACE_DESC sd; memset(&sd, 0, sizeof(sd));
@@ -909,7 +910,7 @@ static void DescribeState(IDirect3DDevice9* d, char* buf, size_t n) {
     if (t0 && t0->GetType() == D3DRTYPE_TEXTURE) ((IDirect3DTexture9*)t0)->GetLevelDesc(0, &td);
     _snprintf(buf, n, "rt=%p %ux%u z=%lu zw=%lu zf=%lu ab=%lu ps=%p vs=%p tex0=%p %ux%u fmt=%d",
               (void*)rt, sd.Width, sd.Height, z, zw, zf, ab, (void*)ps, (void*)vs, (void*)t0, td.Width, td.Height, (int)td.Format);
-    buf[n - 1] = 0;
+    buf[n - 1] = 0; g_seqW = sd.Width;
     REL(rt); REL(ps); REL(vs); REL(t0);
 }
 
@@ -927,15 +928,15 @@ template <int N> static HRESULT WINAPI hSetRT(IDirect3DDevice9* d, DWORD idx, ID
 }
 template <int N> static HRESULT WINAPI hDrawP(IDirect3DDevice9* d, D3DPRIMITIVETYPE t, UINT sv, UINT pc) {
     if (SeqOn()) {
-        LONG k = InterlockedIncrement(&g_nSeq); char b[300]; DescribeState(d, b, sizeof(b));
-        Log("#%ld DRAW type=%d start=%u prims=%u %s", k, (int)t, sv, pc, b);
+        char b[300]; DescribeState(d, b, sizeof(b));
+        if (g_seqW >= 1000) { LONG k = InterlockedIncrement(&g_nSeq); Log("#%ld DRAW type=%d start=%u prims=%u %s", k, (int)t, sv, pc, b); }
     }
     return ((DrawPFn)g_oDrawP[N])(d, t, sv, pc);
 }
 template <int N> static HRESULT WINAPI hDrawIP(IDirect3DDevice9* d, D3DPRIMITIVETYPE t, INT bvi, UINT minv, UINT nv, UINT si, UINT pc) {
     if (SeqOn()) {
-        LONG k = InterlockedIncrement(&g_nSeq); char b[300]; DescribeState(d, b, sizeof(b));
-        Log("#%ld DRAWI type=%d base=%d minV=%u nV=%u start=%u prims=%u %s", k, (int)t, bvi, minv, nv, si, pc, b);
+        char b[300]; DescribeState(d, b, sizeof(b));
+        if (g_seqW >= 1000) { LONG k = InterlockedIncrement(&g_nSeq); Log("#%ld DRAWI type=%d base=%d minV=%u nV=%u start=%u prims=%u %s", k, (int)t, bvi, minv, nv, si, pc, b); }
     }
     return ((DrawIPFn)g_oDrawIP[N])(d, t, bvi, minv, nv, si, pc);
 }
@@ -1047,21 +1048,26 @@ static void ParseMetar(const char* metar) {
     if (ground < -400.0 || ground > 6000.0) ground = 0.0;
     WxLayer f[8]; int nf = 0;
     for (char* tok = strtok(buf, " \r\n\t"); tok; tok = strtok(0, " \r\n\t")) {
-        float cov = -1.f;
-        if (!strncmp(tok, "FEW", 3)) cov = 0.20f; else if (!strncmp(tok, "SCT", 3)) cov = 0.45f;
-        else if (!strncmp(tok, "BKN", 3)) cov = 0.70f; else if (!strncmp(tok, "OVC", 3)) cov = 1.00f;
-        if (cov < 0.f || strlen(tok) < 6 || !isdigit((unsigned char)tok[3]) || !isdigit((unsigned char)tok[4]) || !isdigit((unsigned char)tok[5])) continue;
-        int hund = (tok[3] - '0') * 100 + (tok[4] - '0') * 10 + (tok[5] - '0');
-        bool cb = strstr(tok + 6, "CB") || strstr(tok + 6, "TCU");
+        // FSX format: <oktas 1-8><2-letter type><3-digit base in hundreds of ft>&<type><top...>, e.g. 2CU057&CU001FNMN000N
+        const char* q = tok;
+        int ok = 0; bool numok = false;
+        while (isdigit((unsigned char)*q) && ok < 9) { ok = ok * 10 + (*q - '0'); q++; numok = true; }
+        if (!numok || ok < 1 || ok > 8) continue;
+        if (!isalpha((unsigned char)q[0]) || !isalpha((unsigned char)q[1])) continue;
+        char ty[3] = { q[0], q[1], 0 };
+        if (!isdigit((unsigned char)q[2]) || !isdigit((unsigned char)q[3]) || !isdigit((unsigned char)q[4])) continue;
+        int hund = (q[2] - '0') * 100 + (q[3] - '0') * 10 + (q[4] - '0');
+        float cov = ok <= 2 ? 0.20f : ok <= 4 ? 0.45f : ok <= 7 ? 0.70f : 1.00f;
+        bool cb = !strcmp(ty, "CB") || !strcmp(ty, "TC");
         float agl = hund * 30.48f;
         WxLayer w;
         w.base = (float)ground + agl;
         float th = agl < 1500.f ? 1300.f : (agl < 3500.f ? 1000.f : (agl < 6500.f ? 700.f : 450.f));
         if (cb) th = 3500.f;
         w.top = w.base + th; w.cov = cov;
-        if (agl >= 6000.f)      { w.erode = 0.55f; w.stretch = 0.35f; w.sScale = 0.45f; }   // cirrus-like
-        else if (agl >= 3000.f) { w.erode = 0.50f; w.stretch = 0.60f; w.sScale = 0.70f; }   // altocumulus
-        else                    { w.erode = 0.40f; w.stretch = 1.00f; w.sScale = 1.00f; }   // cumulus / stratocumulus
+        if (agl >= 6000.f)      { w.erode = 0.55f; w.stretch = 0.35f; w.sScale = 0.45f; }
+        else if (agl >= 3000.f) { w.erode = 0.50f; w.stretch = 0.60f; w.sScale = 0.70f; }
+        else                    { w.erode = 0.40f; w.stretch = 1.00f; w.sScale = 1.00f; }
         if (nf < 8) f[nf++] = w;
     }
     WxLayer out[2]; int n = 0;
@@ -1145,7 +1151,7 @@ static DWORD WINAPI SimThread(LPVOID) {
             } else if (id == 8 && hd[3] == 2 && hd[0] >= 40 + 16) {
                 double v[2]; memcpy(v, (BYTE*)pd + 40, sizeof(v));
                 g_altAGL = (float)v[0];
-                if (v[1] > 100.0) g_vis = (float)v[1];
+                if (v[1] > 100.0) g_vis = (float)(v[1] > 80000.0 ? 80000.0 : v[1]);
                 static int hl = 0;
                 if (hl++ % 10 == 0) Log("haze inputs: altAGL=%.0f m  visibility=%.0f m", v[0], v[1]);
             } else if (id == 8 && hd[3] == 3 && hd[0] >= 40 + 24) {
