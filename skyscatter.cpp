@@ -711,7 +711,7 @@ static bool DrawSkyDome(IDirect3DDevice9* d) {
     K2[7][3] = 1.f;
     rSB->Capture();
     d->SetRenderState(D3DRS_ZENABLE, TRUE);
-    d->SetRenderState(D3DRS_ZWRITEENABLE, TRUE);     // sky depth just in front of the far plane: the game's own sky layers (drawn at depth 1) then fail the depth test
+    d->SetRenderState(D3DRS_ZWRITEENABLE, FALSE);
     d->SetRenderState(D3DRS_ZFUNC, D3DCMP_LESSEQUAL);
     d->SetRenderState(D3DRS_ALPHABLENDENABLE, FALSE);
     d->SetRenderState(D3DRS_ALPHATESTENABLE, FALSE);
@@ -733,7 +733,7 @@ static bool DrawSkyDome(IDirect3DDevice9* d) {
     d->SetPixelShaderConstantF(7, &K2[0][0], 8);
     d->SetFVF(D3DFVF_XYZRHW | D3DFVF_TEX1);
     float w = (float)rW, h = (float)rH;
-    const float sz = 0.9999997f;
+    const float sz = 1.0f;
     Vtx q[4] = {
         { -0.5f,  -0.5f, sz, 1.f, 0.f, 0.f },
         { w-0.5f, -0.5f, sz, 1.f, 1.f, 0.f },
@@ -1026,18 +1026,18 @@ static void CountDraw(IDirect3DDevice9* d) {
 // FSX frame order (from the draw log): terrain -> sky dome (no z-write, no blend) -> blended sky layers -> aircraft (z-write)
 static bool DomeFilter(IDirect3DDevice9* d) {
     if (!g.skyDome || !g.enabled || g.zUp || g_inOv || !g_onMain || !g_Kvalid || g_domePhase == 2) return false;
-    if (g_domePhase == 0) {
-        // first draw into the main target this frame: lay our sky down now. It only touches depth==1 pixels and writes a
-        // depth just in front of the far plane, so everything the game draws afterwards (terrain, aircraft, clouds) goes
-        // on top, and anything the game draws at the far plane (its own sky dome / layers / sun) is rejected.
-        g_inOv = true; g_domeDrawn = DrawSkyDome(d); g_inOv = false;
-        g_domePhase = g_domeDrawn ? 1 : 2;
-        if (!g_domeDrawn) return false;
-    }
-    // until the game starts z-writing geometry, also drop its opaque no-z-write draws (the sky dome pieces)
     DWORD zw = 1, ab = 0;
     d->GetRenderState(D3DRS_ZWRITEENABLE, &zw);
     d->GetRenderState(D3DRS_ALPHABLENDENABLE, &ab);
+    if (g_domePhase == 0) {
+        // first draw without z-write after the opaque terrain started = start of the game's sky phase
+        if (zw || g_mainDraws <= 3) return false;
+        g_inOv = true; g_domeDrawn = DrawSkyDome(d); g_inOv = false;
+        if (!g_domeDrawn) { g_domePhase = 2; return false; }
+        g_domePhase = 1;
+    }
+    // sky phase ends at the first z-writing draw (aircraft); until then drop the game's opaque sky dome pieces,
+    // the blended layers (sun, horizon glow) stay
     if (zw) { g_domePhase = 2; return false; }
     return !ab;
 }
@@ -1485,7 +1485,7 @@ BOOL WINAPI DllMain(HINSTANCE h, DWORD reason, LPVOID) {
         sprintf(g_ini, "%s\\skyscatter.ini", g_dir);
         char lp[MAX_PATH]; sprintf(lp, "%s\\skyscatter.log", g_dir);
         g_log = fopen(lp, "w");
-        Log("SkyScatter v0.12.0 loaded");
+        Log("SkyScatter v0.12.1 loaded");
     }
     return TRUE;
 }
