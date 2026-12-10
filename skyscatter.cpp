@@ -268,13 +268,7 @@ float4 main(float2 uv : TEXCOORD0) : COLOR
     float4 cld = sampleCloud(uv);
     a = lerp(a, cld.rgb, cld.a * c11.x);
 
-    // MSFS-style sky colour everywhere, except where the game drew a cloud. The game's clear sky is clearly blue
-    // (b >> r) and gets paler toward the horizon; clouds are white (b ~ r). Cloudness = how much less blue than a clear
-    // sky at this elevation. Cloud pixels keep the game's colour, so clouds stay intact and blend smoothly.
-    float  satS = (sc.b - sc.r) / max(sc.b, 0.05);
-    float  expS = 0.08 + 0.40 * smoothstep(0.0, 0.40, up);
-    float  cloudness = saturate((expS - satS) / (expS * 0.6 + 0.04));
-    float3 outc = lerp(a, sc.rgb, cloudness * saturate(1.0 - c11.x));
+    float3 outc = a;   // normal path: drawn in place of the game's sky dome (clouds come later); fallback: plain replacement
     return float4(lerp(sc.rgb, outc, m), 1.0);
 }
 )HLSL";
