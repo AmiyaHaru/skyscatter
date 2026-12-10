@@ -244,6 +244,15 @@ float3 atmos(float3 v, float3 s, float3 up, float sunAmt)
 )HLSL";
 
 static const char* kSkyMain = R"HLSL(
+// a tap is a usable clear-sky sample only if it looks like sky (blue-ish and close to our sky colour):
+// rejects aircraft parts, terrain and dark objects that would otherwise be smeared across the sky
+void RefTap(float2 uv, float dx, float3 a, inout float3 ref, inout float best)
+{
+    float3 t = tex2D(scene, uv + float2(dx, 0.0)).rgb;
+    float3 d = abs(t - a);
+    if (t.b - t.r > c15.w && d.r + d.g + d.b < c15.x * 4.0 && t.r < best) { best = t.r; ref = t; }
+}
+
 float4 main(float2 uv : TEXCOORD0) : COLOR
 {
     float4 sc = tex2D(scene, uv);
@@ -269,16 +278,18 @@ float4 main(float2 uv : TEXCOORD0) : COLOR
     // replace the sky but keep the game's clouds: estimate the game's clear sky at this pixel from blue-ish
     // pixels on the same row (the least white one), treat the excess as cloud, and shift only the sky part
     float3 ref = sc.rgb;
-    float  best = sc.b - sc.r > c15.w ? sc.r : 2.0;
-    float3 t;
-    t = tex2D(scene, uv + float2(-c15.z, 0.0)).rgb; if (t.b - t.r > c15.w && t.r < best) { best = t.r; ref = t; }
-    t = tex2D(scene, uv + float2(-c15.y, 0.0)).rgb; if (t.b - t.r > c15.w && t.r < best) { best = t.r; ref = t; }
-    t = tex2D(scene, uv + float2(-c15.x, 0.0)).rgb; if (t.b - t.r > c15.w && t.r < best) { best = t.r; ref = t; }
-    t = tex2D(scene, uv + float2( c15.x, 0.0)).rgb; if (t.b - t.r > c15.w && t.r < best) { best = t.r; ref = t; }
-    t = tex2D(scene, uv + float2( c15.y, 0.0)).rgb; if (t.b - t.r > c15.w && t.r < best) { best = t.r; ref = t; }
-    t = tex2D(scene, uv + float2( c15.z, 0.0)).rgb; if (t.b - t.r > c15.w && t.r < best) { best = t.r; ref = t; }
+    float  best = 2.0;
+    RefTap(uv, -c15.z, a, ref, best);
+    RefTap(uv, -c15.y, a, ref, best);
+    RefTap(uv, -c15.x, a, ref, best);
+    RefTap(uv,  c15.x, a, ref, best);
+    RefTap(uv,  c15.y, a, ref, best);
+    RefTap(uv,  c15.z, a, ref, best);
+    RefTap(uv,  0.0,   a, ref, best);
+    if (best > 1.5) ref = a;                       // no sky-like sample found: plain replacement
     float  alpha = saturate((sc.r - ref.r) / max(1.0 - ref.r, 0.15));
-    float3 outc = lerp(sc.rgb + (a - ref) * (1.0 - alpha), a, c11.x);
+    float3 dl = clamp(a - ref, -c15.x * 2.0, c15.x * 2.0);
+    float3 outc = lerp(sc.rgb + dl * (1.0 - alpha), a, c11.x);
     return float4(lerp(sc.rgb, outc, m), 1.0);
 }
 )HLSL";
@@ -1408,7 +1419,7 @@ BOOL WINAPI DllMain(HINSTANCE h, DWORD reason, LPVOID) {
         sprintf(g_ini, "%s\\skyscatter.ini", g_dir);
         char lp[MAX_PATH]; sprintf(lp, "%s\\skyscatter.log", g_dir);
         g_log = fopen(lp, "w");
-        Log("SkyScatter v0.9.0 loaded");
+        Log("SkyScatter v0.9.1 loaded");
     }
     return TRUE;
 }
