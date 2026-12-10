@@ -50,7 +50,7 @@ jobs:
       - name: Build installer
         shell: pwsh
         run: |
-          $v = "0.8.2"
+          $v = "0.9.2"
           if ($env:GITHUB_REF -like "refs/tags/v*") { $v = $env:GITHUB_REF_NAME.TrimStart("v") }
           $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
           if (-not (Test-Path $iscc)) { choco install innosetup -y --no-progress }

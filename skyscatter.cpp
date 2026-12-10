@@ -266,17 +266,13 @@ float4 main(float2 uv : TEXCOORD0) : COLOR
     float4 cld = sampleCloud(uv);
     a = lerp(a, cld.rgb, cld.a * c11.x);
 
-    // grade the game's own sky instead of replacing it: clouds (white) stay untouched and blend
-    // smoothly into the deeper blue, so there is no cut where a cloud crosses the horizon
-    float  l  = (sc.r + sc.g + sc.b) * 0.3333;
-    float3 g  = l + (sc.rgb - l) * 1.25;
-    float  deep = smoothstep(0.03, 0.55, up);
-    g.r *= 1.0 - 0.16 * deep;
-    g.g *= 1.0 - 0.08 * deep;
-    float  wh = saturate((min(sc.r, min(sc.g, sc.b)) - 0.50) / 0.35);
-    g = lerp(g, sc.rgb, wh);
-    g += (a - atmos(v, sv, c5.xyz, 0.0)) * (1.0 - wh) * saturate(1.0 - c11.x);   // sun glow / twilight only
-    float3 outc = lerp(g, a, c11.x);
+    // MSFS-style sky colour everywhere, except where the game drew a cloud. The game's clear sky is clearly blue
+    // (b >> r) and gets paler toward the horizon; clouds are white (b ~ r). Cloudness = how much less blue than a clear
+    // sky at this elevation. Cloud pixels keep the game's colour, so clouds stay intact and blend smoothly.
+    float  satS = (sc.b - sc.r) / max(sc.b, 0.05);
+    float  expS = 0.08 + 0.40 * smoothstep(0.0, 0.40, up);
+    float  cloudness = saturate((expS - satS) / (expS * 0.6 + 0.04));
+    float3 outc = lerp(a, sc.rgb, cloudness * saturate(1.0 - c11.x));
     return float4(lerp(sc.rgb, outc, m), 1.0);
 }
 )HLSL";
@@ -1406,7 +1402,7 @@ BOOL WINAPI DllMain(HINSTANCE h, DWORD reason, LPVOID) {
         sprintf(g_ini, "%s\\skyscatter.ini", g_dir);
         char lp[MAX_PATH]; sprintf(lp, "%s\\skyscatter.log", g_dir);
         g_log = fopen(lp, "w");
-        Log("SkyScatter v0.8.2 loaded");
+        Log("SkyScatter v0.9.2 loaded");
     }
     return TRUE;
 }
