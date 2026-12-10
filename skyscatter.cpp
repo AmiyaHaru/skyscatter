@@ -1027,7 +1027,7 @@ static bool DomeFilter(IDirect3DDevice9* d) {
     DWORD zw = 1, ab = 0;
     d->GetRenderState(D3DRS_ZWRITEENABLE, &zw);
     d->GetRenderState(D3DRS_ALPHABLENDENABLE, &ab);
-    if (g_domePhase == 0) { if (g_mainDraws > 60 && !zw && !ab) g_domePhase = 1; else return false; }
+    if (g_domePhase == 0) { if (g_mainDraws > 3 && !zw && !ab) g_domePhase = 1; else return false; }
     if (g_domePhase == 1) {
         if (zw) { g_domePhase = 2; return false; }
         if (ab) return false;
@@ -1480,7 +1480,7 @@ BOOL WINAPI DllMain(HINSTANCE h, DWORD reason, LPVOID) {
         sprintf(g_ini, "%s\\skyscatter.ini", g_dir);
         char lp[MAX_PATH]; sprintf(lp, "%s\\skyscatter.log", g_dir);
         g_log = fopen(lp, "w");
-        Log("SkyScatter v0.11.3 loaded");
+        Log("SkyScatter v0.11.4 loaded");
     }
     return TRUE;
 }
