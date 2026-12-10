@@ -62,6 +62,7 @@ struct Cfg {
     float hazeZ0 = 0.f;       // >0 overrides the auto-computed depth plane
     int   cloudWeather = 1;   // layers from the sim's METAR (SimConnect); 0 = use cloud_base/top/coverage below
     int   cloudTerrain = 1;   // also draw clouds over terrain (seen from above)
+    int   skyDome = 1;        // replace the game's sky dome draw with our own sky (clouds are drawn later, on top)
     int   enhOn = 1;          // enhance the game's own clouds (post-process)
     float enhStr = 1.0f, enhContrast = 1.6f;
     int   cloudsOn = 0;       // own volumetric clouds (replace the game's)
@@ -100,6 +101,7 @@ static void LoadCfg() {
     g.depthMask = (int)F("depth_mask", 1);
     g.cloudsOn = (int)F("cloud_on", 0);
     g.enhOn = (int)F("enhance_clouds", 1);
+    g.skyDome = (int)F("replace_sky_dome", 1);
     g.enhStr = F("enhance_strength", 0.7f);
     g.enhContrast = F("enhance_contrast", 1.2f);
     g.cloudWeather = (int)F("cloud_from_weather", 1);
@@ -259,7 +261,7 @@ float4 main(float2 uv : TEXCOORD0) : COLOR
     float mB = lerp(1.0, blue, step(1.5, c4.w));
     float nearH = (1.0 - smoothstep(0.0, 0.07, up)) * c4.z;   // near the horizon replace fully (no seam)
     float mBase = c2.w * mH * max(mB, nearH);
-    float m = lerp(mBase, mH, c11.x);   // own clouds: replace the game's sky and clouds completely
+    float m = lerp(lerp(mBase, mH, c11.x), 1.0, c14.w);   // c14.w = 1: drawn in place of the game's sky dome   // own clouds: replace the game's sky and clouds completely
 
     float3 sv = normalize(c3.xyz);
     float3 a = atmos(v, sv, c5.xyz, 1.0);
@@ -694,6 +696,60 @@ static void Hotkeys() {
 struct Vtx { float x, y, z, rhw, u, v; };
 
 static IDirect3DSurface9* g_bbPtr;
+static float g_Ksave[7][4], g_K2save[8][4];
+static bool  g_Kvalid;
+static volatile LONG g_domeFrame = -2;
+extern volatile LONG g_frame;
+
+// Draw our sky exactly where the game draws its sky dome. Terrain/aircraft are already in the depth buffer, the clouds
+// (drawn later by the game) blend over our sky, so nothing has to be guessed about where the clouds are.
+static bool DrawSkyDome(IDirect3DDevice9* d) {
+    if (!g_Kvalid || !rPS || !rTex || rdev != d) return false;
+    IDirect3DSurface9* rt = 0; D3DSURFACE_DESC sd;
+    if (FAILED(d->GetRenderTarget(0, &rt)) || !rt) return false;
+    bool ok = SUCCEEDED(rt->GetDesc(&sd)) && sd.Width == rW && sd.Height == rH;
+    rt->Release();
+    if (!ok) return false;
+    float K[7][4], K2[8][4];
+    memcpy(K, g_Ksave, sizeof(K)); memcpy(K2, g_K2save, sizeof(K2));
+    K2[7][3] = 1.f;
+    rSB->Capture();
+    d->SetRenderState(D3DRS_ZENABLE, TRUE);
+    d->SetRenderState(D3DRS_ZWRITEENABLE, FALSE);
+    d->SetRenderState(D3DRS_ZFUNC, D3DCMP_LESSEQUAL);
+    d->SetRenderState(D3DRS_ALPHABLENDENABLE, FALSE);
+    d->SetRenderState(D3DRS_ALPHATESTENABLE, FALSE);
+    d->SetRenderState(D3DRS_CULLMODE, D3DCULL_NONE);
+    d->SetRenderState(D3DRS_STENCILENABLE, FALSE);
+    d->SetRenderState(D3DRS_FOGENABLE, FALSE);
+    d->SetRenderState(D3DRS_SCISSORTESTENABLE, FALSE);
+    d->SetRenderState(D3DRS_COLORWRITEENABLE, 0xF);
+    d->SetRenderState(D3DRS_SRGBWRITEENABLE, FALSE);
+    d->SetTexture(0, rTex);
+    d->SetTexture(2, 0);
+    d->SetSamplerState(0, D3DSAMP_MINFILTER, D3DTEXF_POINT);
+    d->SetSamplerState(0, D3DSAMP_MAGFILTER, D3DTEXF_POINT);
+    d->SetSamplerState(0, D3DSAMP_ADDRESSU, D3DTADDRESS_CLAMP);
+    d->SetSamplerState(0, D3DSAMP_ADDRESSV, D3DTADDRESS_CLAMP);
+    d->SetVertexShader(0);
+    d->SetPixelShader(rPS);
+    d->SetPixelShaderConstantF(0, &K[0][0], 7);
+    d->SetPixelShaderConstantF(7, &K2[0][0], 8);
+    d->SetFVF(D3DFVF_XYZRHW | D3DFVF_TEX1);
+    float w = (float)rW, h = (float)rH;
+    Vtx q[4] = {
+        { -0.5f,  -0.5f, 1.f, 1.f, 0.f, 0.f },
+        { w-0.5f, -0.5f, 1.f, 1.f, 1.f, 0.f },
+        { -0.5f, h-0.5f, 1.f, 1.f, 0.f, 1.f },
+        { w-0.5f, h-0.5f, 1.f, 1.f, 1.f, 1.f },
+    };
+    d->DrawPrimitiveUP(D3DPT_TRIANGLESTRIP, 2, q, sizeof(Vtx));
+    rSB->Apply();
+    g_domeFrame = g_frame;
+    static int nl = 0; if (nl++ < 4) Log("sky dome replaced (frame %ld)", (long)g_frame);
+    return true;
+}
+
 static void DrawOverlay(IDirect3DDevice9* d) {
     Hotkeys();
     if (!g.enabled || g_failed || !g_haveView || !g_havePersp) return;
@@ -784,6 +840,7 @@ static void DrawOverlay(IDirect3DDevice9* d) {
         K2[7][0] = (float)nl;
     }
 
+    memcpy(g_Ksave, K, sizeof(K)); memcpy(g_K2save, K2, sizeof(K2)); g_Kvalid = (g.autoSun ? g_haveSun : true);
     if (SUCCEEDED(d->StretchRect(bb, 0, rTexSurf, 0, D3DTEXF_NONE))) {
         if (doClouds) {   // ---- pass 1: raymarch clouds at half resolution ----
             d->SetDepthStencilSurface(0);               // RT is smaller / possibly non-MSAA: no depth here
@@ -917,7 +974,7 @@ static void DrawOverlay(IDirect3DDevice9* d) {
             d->SetPixelShader(rPS);
         }
         // sky pass last: opaque, only depth==1 pixels, samples the pre-haze copy so it also undoes haze on sky/clouds
-        d->DrawPrimitiveUP(D3DPT_TRIANGLESTRIP, 2, q, sizeof(Vtx));
+        if (g_domeFrame != g_frame) d->DrawPrimitiveUP(D3DPT_TRIANGLESTRIP, 2, q, sizeof(Vtx));
     }
 
     d->SetRenderTarget(0, oldRT);
@@ -953,7 +1010,9 @@ static void DiagFrame(IDirect3DDevice9* d) {
 
 // Run the overlay BEFORE the game draws its 2D UI (menus, text) and not after it:
 // the first screen-space (XYZRHW) draw into the backbuffer after the 3D scene triggers it.
-static volatile LONG g_frame, g_ovFrame = -1, g_mainDraws;
+volatile LONG g_frame;
+static volatile LONG g_ovFrame = -1, g_mainDraws;
+static int g_domePhase; static bool g_domeDrawn;
 static bool g_inOv, g_onMain;
 static void RunOverlay(IDirect3DDevice9* d, const char* how) {
     g_inOv = true; DrawOverlay(d); g_inOv = false; g_ovFrame = g_frame;
@@ -967,10 +1026,26 @@ static void CountDraw(IDirect3DDevice9* d) {
     if (fvf & D3DFVF_XYZRHW) RunOverlay(d, "early-ui");
 }
 
+// FSX frame order (from the draw log): terrain -> sky dome (no z-write, no blend) -> blended sky layers -> aircraft (z-write)
+static bool DomeFilter(IDirect3DDevice9* d) {
+    if (!g.skyDome || !g.enabled || g.zUp || g_inOv || !g_onMain || !g_Kvalid) return false;
+    DWORD zw = 1, ab = 0;
+    d->GetRenderState(D3DRS_ZWRITEENABLE, &zw);
+    d->GetRenderState(D3DRS_ALPHABLENDENABLE, &ab);
+    if (g_domePhase == 0) { if (g_mainDraws > 60 && !zw && !ab) g_domePhase = 1; else return false; }
+    if (g_domePhase == 1) {
+        if (zw) { g_domePhase = 2; return false; }
+        if (ab) return false;
+        if (!g_domeDrawn) { g_inOv = true; g_domeDrawn = DrawSkyDome(d); g_inOv = false; if (!g_domeDrawn) { g_domePhase = 2; return false; } }
+        return true;      // skip the game's own sky dome draw
+    }
+    return false;
+}
+
 template <int N> static HRESULT WINAPI hPresent(IDirect3DDevice9* d, const RECT* a, const RECT* b, HWND c, const RGNDATA* e) {
     DiagFrame(d);
     if (g_ovFrame != g_frame) RunOverlay(d, "present");
-    g_frame++; g_mainDraws = 0;
+    g_frame++; g_mainDraws = 0; g_domePhase = 0; g_domeDrawn = false;
     return ((PresentFn)g_oPresent[N])(d, a, b, c, e);
 }
 template <int N> static HRESULT WINAPI hReset(IDirect3DDevice9* d, D3DPRESENT_PARAMETERS* p) {
@@ -1028,7 +1103,11 @@ template <int N> static HRESULT WINAPI hClear(IDirect3DDevice9* d, DWORD cnt, co
     return ((ClearFn)g_oClear[N])(d, cnt, r, fl, c, z, st);
 }
 template <int N> static HRESULT WINAPI hSetRT(IDirect3DDevice9* d, DWORD idx, IDirect3DSurface9* s) {
-    if (idx == 0 && !g_inOv) g_onMain = (s != 0 && s == g_bbPtr);
+    if (idx == 0 && !g_inOv) {
+        bool on = (s != 0 && s == g_bbPtr);
+        if (s && !on && rW) { D3DSURFACE_DESC sd; if (SUCCEEDED(s->GetDesc(&sd))) on = (sd.Width == rW && sd.Height == rH); }
+        g_onMain = on;
+    }
     if (SeqOn()) {
         LONG k = InterlockedIncrement(&g_nSeq);
         D3DSURFACE_DESC sd; memset(&sd, 0, sizeof(sd)); if (s) s->GetDesc(&sd);
@@ -1038,6 +1117,7 @@ template <int N> static HRESULT WINAPI hSetRT(IDirect3DDevice9* d, DWORD idx, ID
 }
 template <int N> static HRESULT WINAPI hDrawP(IDirect3DDevice9* d, D3DPRIMITIVETYPE t, UINT sv, UINT pc) {
     CountDraw(d);
+    if (DomeFilter(d)) return D3D_OK;
     if (SeqOn()) {
         char b[300]; DescribeState(d, b, sizeof(b));
         if (g_seqW >= 1000) { LONG k = InterlockedIncrement(&g_nSeq); Log("#%ld DRAW type=%d start=%u prims=%u %s", k, (int)t, sv, pc, b); }
@@ -1046,6 +1126,7 @@ template <int N> static HRESULT WINAPI hDrawP(IDirect3DDevice9* d, D3DPRIMITIVET
 }
 template <int N> static HRESULT WINAPI hDrawIP(IDirect3DDevice9* d, D3DPRIMITIVETYPE t, INT bvi, UINT minv, UINT nv, UINT si, UINT pc) {
     CountDraw(d);
+    if (DomeFilter(d)) return D3D_OK;
     if (SeqOn()) {
         char b[300]; DescribeState(d, b, sizeof(b));
         if (g_seqW >= 1000) { LONG k = InterlockedIncrement(&g_nSeq); Log("#%ld DRAWI type=%d base=%d minV=%u nV=%u start=%u prims=%u %s", k, (int)t, bvi, minv, nv, si, pc, b); }
@@ -1402,7 +1483,7 @@ BOOL WINAPI DllMain(HINSTANCE h, DWORD reason, LPVOID) {
         sprintf(g_ini, "%s\\skyscatter.ini", g_dir);
         char lp[MAX_PATH]; sprintf(lp, "%s\\skyscatter.log", g_dir);
         g_log = fopen(lp, "w");
-        Log("SkyScatter v0.9.2 loaded");
+        Log("SkyScatter v0.11.0 loaded");
     }
     return TRUE;
 }
