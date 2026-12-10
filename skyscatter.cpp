@@ -194,13 +194,13 @@ float4 sampleCloud(float2 uv)
 
 float3 skyGrad(float h)
 {
-    float3 c = float3(0.84, 0.90, 0.96);
-    c = lerp(c, float3(0.66, 0.82, 0.96), saturate(h / 0.087));
-    c = lerp(c, float3(0.42, 0.67, 0.94), saturate((h - 0.087) / 0.173));
-    c = lerp(c, float3(0.28, 0.54, 0.89), saturate((h - 0.26) / 0.24));
-    c = lerp(c, float3(0.20, 0.44, 0.82), saturate((h - 0.5) / 0.21));
-    c = lerp(c, float3(0.15, 0.36, 0.75), saturate((h - 0.71) / 0.16));
-    c = lerp(c, float3(0.12, 0.31, 0.70), saturate((h - 0.87) / 0.13));
+    float3 c = float3(0.80, 0.88, 0.96);
+    c = lerp(c, float3(0.50, 0.72, 0.95), saturate(h / 0.04));
+    c = lerp(c, float3(0.35, 0.60, 0.92), saturate((h - 0.04) / 0.11));
+    c = lerp(c, float3(0.26, 0.51, 0.88), saturate((h - 0.15) / 0.15));
+    c = lerp(c, float3(0.20, 0.43, 0.82), saturate((h - 0.30) / 0.20));
+    c = lerp(c, float3(0.15, 0.36, 0.75), saturate((h - 0.50) / 0.25));
+    c = lerp(c, float3(0.11, 0.30, 0.69), saturate((h - 0.75) / 0.25));
     return c;
 }
 
@@ -1480,7 +1480,7 @@ BOOL WINAPI DllMain(HINSTANCE h, DWORD reason, LPVOID) {
         sprintf(g_ini, "%s\\skyscatter.ini", g_dir);
         char lp[MAX_PATH]; sprintf(lp, "%s\\skyscatter.log", g_dir);
         g_log = fopen(lp, "w");
-        Log("SkyScatter v0.11.1 loaded");
+        Log("SkyScatter v0.11.2 loaded");
     }
     return TRUE;
 }
