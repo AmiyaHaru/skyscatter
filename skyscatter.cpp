@@ -276,7 +276,7 @@ float4 main(float2 uv : TEXCOORD0) : COLOR
     float  wh = saturate((min(sc.r, min(sc.g, sc.b)) - 0.50) / 0.35);
     g = lerp(g, sc.rgb, wh);
     g += (a - atmos(v, sv, c5.xyz, 0.0)) * (1.0 - wh) * saturate(1.0 - c11.x);   // sun glow / twilight only
-    float3 outc = lerp(g, a, c11.x);
+    float3 outc = lerp(g, a, saturate(c11.x + c14.w));   // early mode (clouds not drawn yet): plain replacement
     return float4(lerp(sc.rgb, outc, m), 1.0);
 }
 )HLSL";
@@ -698,14 +698,16 @@ static void Hotkeys() {
 struct Vtx { float x, y, z, rhw, u, v; };
 
 static IDirect3DSurface9* g_bbPtr;
+static bool g_earlyMode;
 static void DrawOverlay(IDirect3DDevice9* d) {
     Hotkeys();
     if (!g.enabled || g_failed || !g_haveView || !g_havePersp) return;
 
     IDirect3DSurface9* bb = 0;
-    if (FAILED(d->GetBackBuffer(0, 0, D3DBACKBUFFER_TYPE_MONO, &bb)) || !bb) return;
+    if (g_earlyMode) { if (FAILED(d->GetRenderTarget(0, &bb)) || !bb) return; }   // mid-scene: draw into the surface being rendered
+    else if (FAILED(d->GetBackBuffer(0, 0, D3DBACKBUFFER_TYPE_MONO, &bb)) || !bb) return;
     D3DSURFACE_DESC bd; bb->GetDesc(&bd);
-    g_bbPtr = bb;
+    if (!g_earlyMode) g_bbPtr = bb;
 
     if (d != rdev || bd.Width != rW || bd.Height != rH) {
         ReleaseRes();
@@ -766,7 +768,7 @@ static void DrawOverlay(IDirect3DDevice9* d) {
     bool doClouds = g.cloudsOn && !g.zUp && rPS3 && rCloudSurf && rCloudTex && rVol && g_havePos;
     float K2[8][4] = { {0,0,0,0}, {0,0,0,0}, {0,0,0,0}, {0,0,0,0}, {0,0,0,0}, {0,0,0,0}, {0,0,0,0}, {0,0,0,0} };
     K2[4][1] = (float)rCloudW; K2[4][2] = (float)rCloudH;
-    K2[7][1] = g.enhStr; K2[7][2] = g.enhContrast;
+    K2[7][1] = g.enhStr; K2[7][2] = g.enhContrast; K2[7][3] = g_earlyMode ? 1.f : 0.f;
     if (doClouds) {
         WxLayer L[2]; int nl = 0;
         if (g.cloudWeather && g_nwx >= 0) { nl = g_nwx; for (int i = 0; i < nl && i < 2; i++) L[i] = g_wx[i]; }
@@ -960,21 +962,27 @@ static void DiagFrame(IDirect3DDevice9* d) {
 static volatile LONG g_frame, g_ovFrame = -1, g_mainDraws;
 static bool g_inOv, g_onMain;
 static void RunOverlay(IDirect3DDevice9* d, const char* how) {
-    g_inOv = true; DrawOverlay(d); g_inOv = false; g_ovFrame = g_frame;
+    g_earlyMode = (how[0] == 'e'); g_inOv = true; DrawOverlay(d); g_inOv = false; g_earlyMode = false; g_ovFrame = g_frame;
     static int nl = 0; if (nl++ < 6) Log("overlay run via %s (frame %ld, main draws %ld)", how, g_frame, g_mainDraws);
 }
+static bool g_seenSky;
+// FSX order (from the draw log): terrain -> sky dome (zwrite off, no blend) -> sun/horizon layers -> aircraft ->
+// cloud sprites and other blended z-writing draws. Run the overlay right when the first blended z-writing draw
+// follows the sky: terrain, sky and aircraft are done, clouds and the 2D UI are not.
 static void CountDraw(IDirect3DDevice9* d) {
-    if (g_inOv || !g_onMain) return;
+    if (g_inOv || !g_onMain || g_ovFrame == g_frame) return;
     g_mainDraws++;
-    if (g_ovFrame == g_frame || g_mainDraws < 150) return;
-    DWORD fvf = 0; d->GetFVF(&fvf);
-    if (fvf & D3DFVF_XYZRHW) RunOverlay(d, "early-ui");
+    DWORD zw = 1, ab = 0;
+    d->GetRenderState(D3DRS_ZWRITEENABLE, &zw);
+    d->GetRenderState(D3DRS_ALPHABLENDENABLE, &ab);
+    if (!g_seenSky) { if (!zw && !ab && g_mainDraws > 60) g_seenSky = true; return; }
+    if (zw && ab) RunOverlay(d, "early-clouds");
 }
 
 template <int N> static HRESULT WINAPI hPresent(IDirect3DDevice9* d, const RECT* a, const RECT* b, HWND c, const RGNDATA* e) {
     DiagFrame(d);
     if (g_ovFrame != g_frame) RunOverlay(d, "present");
-    g_frame++; g_mainDraws = 0;
+    g_frame++; g_mainDraws = 0; g_seenSky = false;
     return ((PresentFn)g_oPresent[N])(d, a, b, c, e);
 }
 template <int N> static HRESULT WINAPI hReset(IDirect3DDevice9* d, D3DPRESENT_PARAMETERS* p) {
@@ -1032,7 +1040,11 @@ template <int N> static HRESULT WINAPI hClear(IDirect3DDevice9* d, DWORD cnt, co
     return ((ClearFn)g_oClear[N])(d, cnt, r, fl, c, z, st);
 }
 template <int N> static HRESULT WINAPI hSetRT(IDirect3DDevice9* d, DWORD idx, IDirect3DSurface9* s) {
-    if (idx == 0 && !g_inOv) g_onMain = (s != 0 && s == g_bbPtr);
+    if (idx == 0 && !g_inOv) {
+        bool on = (s != 0 && s == g_bbPtr);
+        if (s && !on && rW) { D3DSURFACE_DESC sd; if (SUCCEEDED(s->GetDesc(&sd))) on = (sd.Width == rW && sd.Height == rH); }
+        g_onMain = on;
+    }
     if (SeqOn()) {
         LONG k = InterlockedIncrement(&g_nSeq);
         D3DSURFACE_DESC sd; memset(&sd, 0, sizeof(sd)); if (s) s->GetDesc(&sd);
@@ -1406,7 +1418,7 @@ BOOL WINAPI DllMain(HINSTANCE h, DWORD reason, LPVOID) {
         sprintf(g_ini, "%s\\skyscatter.ini", g_dir);
         char lp[MAX_PATH]; sprintf(lp, "%s\\skyscatter.log", g_dir);
         g_log = fopen(lp, "w");
-        Log("SkyScatter v0.8.1 loaded");
+        Log("SkyScatter v0.10.0 loaded");
     }
     return TRUE;
 }
