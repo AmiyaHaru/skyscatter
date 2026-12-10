@@ -693,17 +693,18 @@ static IDirect3DSurface9* g_bbPtr;
 static float g_Ksave[7][4], g_K2save[8][4];
 static bool  g_Kvalid;
 static volatile LONG g_domeFrame = -2;
+static volatile LONG g_dOK, g_dFailRT, g_dFailState, g_dNoPhase, g_dFrames;
 extern volatile LONG g_frame;
 
 // Draw our sky exactly where the game draws its sky dome. Terrain/aircraft are already in the depth buffer, the clouds
 // (drawn later by the game) blend over our sky, so nothing has to be guessed about where the clouds are.
 static bool DrawSkyDome(IDirect3DDevice9* d) {
-    if (!g_Kvalid || !rPS || !rTex || rdev != d) return false;
+    if (!g_Kvalid || !rPS || !rTex || rdev != d) { g_dFailState++; return false; }
     IDirect3DSurface9* rt = 0; D3DSURFACE_DESC sd;
     if (FAILED(d->GetRenderTarget(0, &rt)) || !rt) return false;
     bool ok = SUCCEEDED(rt->GetDesc(&sd)) && sd.Width == rW && sd.Height == rH;
     rt->Release();
-    if (!ok) return false;
+    if (!ok) { g_dFailRT++; return false; }
     float K[7][4], K2[8][4];
     memcpy(K, g_Ksave, sizeof(K)); memcpy(K2, g_K2save, sizeof(K2));
     K2[7][3] = 1.f;
@@ -739,7 +740,7 @@ static bool DrawSkyDome(IDirect3DDevice9* d) {
     };
     d->DrawPrimitiveUP(D3DPT_TRIANGLESTRIP, 2, q, sizeof(Vtx));
     rSB->Apply();
-    g_domeFrame = g_frame;
+    g_domeFrame = g_frame; g_dOK++;
     static int nl = 0; if (nl++ < 4) Log("sky dome replaced (frame %ld)", (long)g_frame);
     return true;
 }
@@ -1039,6 +1040,7 @@ static bool DomeFilter(IDirect3DDevice9* d) {
 template <int N> static HRESULT WINAPI hPresent(IDirect3DDevice9* d, const RECT* a, const RECT* b, HWND c, const RGNDATA* e) {
     DiagFrame(d);
     if (g_ovFrame != g_frame) RunOverlay(d, "present");
+    g_dFrames++; if (!g_domeDrawn) g_dNoPhase++;
     g_frame++; g_mainDraws = 0; g_domePhase = 0; g_domeDrawn = false;
     return ((PresentFn)g_oPresent[N])(d, a, b, c, e);
 }
@@ -1186,6 +1188,7 @@ static DWORD WINAPI StatsThread(LPVOID) {
         Sleep(5000);
         Log("t=%ds present=%ld scPresent=%ld endscene=%ld setT=%ld vsc=%ld", t * 5,
             g_nPresentCalls, g_nSCPresentCalls, g_nEndCalls, g_nSetTCalls, g_nVSCCalls);
+        Log("dome: frames=%ld ok=%ld failState=%ld failRT=%ld notReached=%ld onMain=%d", g_dFrames, g_dOK, g_dFailState, g_dFailRT, g_dNoPhase, (int)g_onMain);
         if (t == 3) LogModules();
     }
     return 0;
@@ -1477,7 +1480,7 @@ BOOL WINAPI DllMain(HINSTANCE h, DWORD reason, LPVOID) {
         sprintf(g_ini, "%s\\skyscatter.ini", g_dir);
         char lp[MAX_PATH]; sprintf(lp, "%s\\skyscatter.log", g_dir);
         g_log = fopen(lp, "w");
-        Log("SkyScatter v0.11.0 loaded");
+        Log("SkyScatter v0.11.1 loaded");
     }
     return TRUE;
 }
