@@ -2,7 +2,7 @@
 ; Build: ISCC.exe /DMyVersion=0.1.0 installer.iss   (output in dist\)
 
 #ifndef MyVersion
-  #define MyVersion "0.12.1"
+  #define MyVersion "0.13.0"
 #endif
 
 [Setup]
