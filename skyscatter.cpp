@@ -203,7 +203,7 @@ float3 skyGrad(float h)
     c = lerp(c, float3(0.20, 0.43, 0.82), saturate((h - 0.30) / 0.20));
     c = lerp(c, float3(0.15, 0.36, 0.75), saturate((h - 0.50) / 0.25));
     c = lerp(c, float3(0.11, 0.30, 0.69), saturate((h - 0.75) / 0.25));
-    c = lerp(c, float3(dot(c, float3(0.30, 0.59, 0.11))), 0.12);
+    c = lerp(c, dot(c, float3(0.30, 0.59, 0.11)).xxx, 0.12);
     return c;
 }
 
