@@ -258,7 +258,7 @@ float4 main(float2 uv : TEXCOORD0) : COLOR
     // c4.z = 1 when the depth test already restricts us to real sky pixels:
     // then pixels below the geometric horizon (horizon dip at altitude) are sky too -> cover them
     float mH = lerp(1.0, hor,  step(0.5, c4.w) * (1.0 - c4.z));
-    float mB = lerp(1.0, blue, step(1.5, c4.w));
+    float mB = lerp(1.0, blue, step(1.5, c4.w) * (1.0 - c4.z));   // depth test already limits us to sky: no blue-ness test (it left pale sky half-replaced = grey)
     float nearH = (1.0 - smoothstep(0.0, 0.07, up)) * c4.z;   // near the horizon replace fully (no seam)
     float mBase = c2.w * mH * max(mB, nearH);
     float m = lerp(lerp(mBase, mH, c11.x), 1.0, c14.w);   // c14.w = 1: drawn in place of the game's sky dome   // own clouds: replace the game's sky and clouds completely
@@ -1480,7 +1480,7 @@ BOOL WINAPI DllMain(HINSTANCE h, DWORD reason, LPVOID) {
         sprintf(g_ini, "%s\\skyscatter.ini", g_dir);
         char lp[MAX_PATH]; sprintf(lp, "%s\\skyscatter.log", g_dir);
         g_log = fopen(lp, "w");
-        Log("SkyScatter v0.11.2 loaded");
+        Log("SkyScatter v0.11.3 loaded");
     }
     return TRUE;
 }
