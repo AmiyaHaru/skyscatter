@@ -266,17 +266,8 @@ float4 main(float2 uv : TEXCOORD0) : COLOR
     float4 cld = sampleCloud(uv);
     a = lerp(a, cld.rgb, cld.a * c11.x);
 
-    // grade the game's own sky instead of replacing it: clouds (white) stay untouched and blend
-    // smoothly into the deeper blue, so there is no cut where a cloud crosses the horizon
-    float  l  = (sc.r + sc.g + sc.b) * 0.3333;
-    float3 g  = l + (sc.rgb - l) * 1.25;
-    float  deep = smoothstep(0.03, 0.55, up);
-    g.r *= 1.0 - 0.16 * deep;
-    g.g *= 1.0 - 0.08 * deep;
-    float  wh = saturate((min(sc.r, min(sc.g, sc.b)) - 0.50) / 0.35);
-    g = lerp(g, sc.rgb, wh);
-    g += (a - atmos(v, sv, c5.xyz, 0.0)) * (1.0 - wh) * saturate(1.0 - c11.x);   // sun glow / twilight only
-    float3 outc = lerp(g, a, saturate(c11.x + c14.w));   // early mode (clouds not drawn yet): plain replacement
+    // runs before the game draws its clouds, so plain replacement of the sky pixels is safe
+    float3 outc = a;
     return float4(lerp(sc.rgb, outc, m), 1.0);
 }
 )HLSL";
