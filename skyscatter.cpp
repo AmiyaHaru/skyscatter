@@ -284,6 +284,7 @@ float4 main(float2 uv : TEXCOORD0) : COLOR
     // flat-earth distance to the ground along this ray; rays at/above the horizon -> very far
     float d   = c6.x / (max(-vy, 0.0) + 0.0015);
     float amt = min(1.0 - exp(-d * c6.y), c6.z) * c6.w;
+    amt *= 1.0 - saturate(vy * 40.0);   // never haze the sky (rays above the horizon)
     float3 sc0 = tex2D(scene, uv).rgb;
     float mn0 = min(sc0.r, min(sc0.g, sc0.b));
     float sat0 = (max(sc0.r, max(sc0.g, sc0.b)) - mn0) / max(max(sc0.r, max(sc0.g, sc0.b)), 0.001);
@@ -710,7 +711,7 @@ static bool DrawSkyDome(IDirect3DDevice9* d) {
     K2[7][3] = 1.f;
     rSB->Capture();
     d->SetRenderState(D3DRS_ZENABLE, TRUE);
-    d->SetRenderState(D3DRS_ZWRITEENABLE, FALSE);
+    d->SetRenderState(D3DRS_ZWRITEENABLE, TRUE);     // sky depth just in front of the far plane: the game's own sky layers (drawn at depth 1) then fail the depth test
     d->SetRenderState(D3DRS_ZFUNC, D3DCMP_LESSEQUAL);
     d->SetRenderState(D3DRS_ALPHABLENDENABLE, FALSE);
     d->SetRenderState(D3DRS_ALPHATESTENABLE, FALSE);
@@ -732,11 +733,12 @@ static bool DrawSkyDome(IDirect3DDevice9* d) {
     d->SetPixelShaderConstantF(7, &K2[0][0], 8);
     d->SetFVF(D3DFVF_XYZRHW | D3DFVF_TEX1);
     float w = (float)rW, h = (float)rH;
+    const float sz = 0.9999997f;
     Vtx q[4] = {
-        { -0.5f,  -0.5f, 1.f, 1.f, 0.f, 0.f },
-        { w-0.5f, -0.5f, 1.f, 1.f, 1.f, 0.f },
-        { -0.5f, h-0.5f, 1.f, 1.f, 0.f, 1.f },
-        { w-0.5f, h-0.5f, 1.f, 1.f, 1.f, 1.f },
+        { -0.5f,  -0.5f, sz, 1.f, 0.f, 0.f },
+        { w-0.5f, -0.5f, sz, 1.f, 1.f, 0.f },
+        { -0.5f, h-0.5f, sz, 1.f, 0.f, 1.f },
+        { w-0.5f, h-0.5f, sz, 1.f, 1.f, 1.f },
     };
     d->DrawPrimitiveUP(D3DPT_TRIANGLESTRIP, 2, q, sizeof(Vtx));
     rSB->Apply();
@@ -1023,18 +1025,21 @@ static void CountDraw(IDirect3DDevice9* d) {
 
 // FSX frame order (from the draw log): terrain -> sky dome (no z-write, no blend) -> blended sky layers -> aircraft (z-write)
 static bool DomeFilter(IDirect3DDevice9* d) {
-    if (!g.skyDome || !g.enabled || g.zUp || g_inOv || !g_onMain || !g_Kvalid) return false;
+    if (!g.skyDome || !g.enabled || g.zUp || g_inOv || !g_onMain || !g_Kvalid || g_domePhase == 2) return false;
+    if (g_domePhase == 0) {
+        // first draw into the main target this frame: lay our sky down now. It only touches depth==1 pixels and writes a
+        // depth just in front of the far plane, so everything the game draws afterwards (terrain, aircraft, clouds) goes
+        // on top, and anything the game draws at the far plane (its own sky dome / layers / sun) is rejected.
+        g_inOv = true; g_domeDrawn = DrawSkyDome(d); g_inOv = false;
+        g_domePhase = g_domeDrawn ? 1 : 2;
+        if (!g_domeDrawn) return false;
+    }
+    // until the game starts z-writing geometry, also drop its opaque no-z-write draws (the sky dome pieces)
     DWORD zw = 1, ab = 0;
     d->GetRenderState(D3DRS_ZWRITEENABLE, &zw);
     d->GetRenderState(D3DRS_ALPHABLENDENABLE, &ab);
-    if (g_domePhase == 0) { if (g_mainDraws > 3 && !zw && !ab) g_domePhase = 1; else return false; }
-    if (g_domePhase == 1) {
-        if (zw) { g_domePhase = 2; return false; }
-        if (ab) return false;
-        if (!g_domeDrawn) { g_inOv = true; g_domeDrawn = DrawSkyDome(d); g_inOv = false; if (!g_domeDrawn) { g_domePhase = 2; return false; } }
-        return true;      // skip the game's own sky dome draw
-    }
-    return false;
+    if (zw) { g_domePhase = 2; return false; }
+    return !ab;
 }
 
 template <int N> static HRESULT WINAPI hPresent(IDirect3DDevice9* d, const RECT* a, const RECT* b, HWND c, const RGNDATA* e) {
@@ -1480,7 +1485,7 @@ BOOL WINAPI DllMain(HINSTANCE h, DWORD reason, LPVOID) {
         sprintf(g_ini, "%s\\skyscatter.ini", g_dir);
         char lp[MAX_PATH]; sprintf(lp, "%s\\skyscatter.log", g_dir);
         g_log = fopen(lp, "w");
-        Log("SkyScatter v0.11.4 loaded");
+        Log("SkyScatter v0.12.0 loaded");
     }
     return TRUE;
 }
