@@ -173,7 +173,6 @@ float4 c11 : register(c11);  // ownClouds flag, cloudRT width, height
 float4 c12 : register(c12);  // cloud layer 2: base, top, coverage, erode
 float4 c13 : register(c13);  // stretch L1, stretch L2, sigmaScale L1, sigmaScale L2
 float4 c14 : register(c14);  // number of cloud layers
-float4 c15 : register(c15);  // sky-reference tap offsets (x) and blue margin
 
 sampler2D cloudTex : register(s2);
 
@@ -262,23 +261,22 @@ float4 main(float2 uv : TEXCOORD0) : COLOR
     float mBase = c2.w * mH * max(mB, nearH);
     float m = lerp(mBase, mH, c11.x);   // own clouds: replace the game's sky and clouds completely
 
-    float3 a = atmos(v, normalize(c3.xyz), c5.xyz, 1.0);
+    float3 sv = normalize(c3.xyz);
+    float3 a = atmos(v, sv, c5.xyz, 1.0);
     float4 cld = sampleCloud(uv);
     a = lerp(a, cld.rgb, cld.a * c11.x);
 
-    // replace the sky but keep the game's clouds: estimate the game's clear sky at this pixel from blue-ish
-    // pixels on the same row (the least white one), treat the excess as cloud, and shift only the sky part
-    float3 ref = sc.rgb;
-    float  best = sc.b - sc.r > c15.w ? sc.r : 2.0;
-    float3 t;
-    t = tex2D(scene, uv + float2(-c15.z, 0.0)).rgb; if (t.b - t.r > c15.w && t.r < best) { best = t.r; ref = t; }
-    t = tex2D(scene, uv + float2(-c15.y, 0.0)).rgb; if (t.b - t.r > c15.w && t.r < best) { best = t.r; ref = t; }
-    t = tex2D(scene, uv + float2(-c15.x, 0.0)).rgb; if (t.b - t.r > c15.w && t.r < best) { best = t.r; ref = t; }
-    t = tex2D(scene, uv + float2( c15.x, 0.0)).rgb; if (t.b - t.r > c15.w && t.r < best) { best = t.r; ref = t; }
-    t = tex2D(scene, uv + float2( c15.y, 0.0)).rgb; if (t.b - t.r > c15.w && t.r < best) { best = t.r; ref = t; }
-    t = tex2D(scene, uv + float2( c15.z, 0.0)).rgb; if (t.b - t.r > c15.w && t.r < best) { best = t.r; ref = t; }
-    float  alpha = saturate((sc.r - ref.r) / max(1.0 - ref.r, 0.15));
-    float3 outc = lerp(sc.rgb + (a - ref) * (1.0 - alpha), a, c11.x);
+    // grade the game's own sky instead of replacing it: clouds (white) stay untouched and blend
+    // smoothly into the deeper blue, so there is no cut where a cloud crosses the horizon
+    float  l  = (sc.r + sc.g + sc.b) * 0.3333;
+    float3 g  = l + (sc.rgb - l) * 1.25;
+    float  deep = smoothstep(0.03, 0.55, up);
+    g.r *= 1.0 - 0.16 * deep;
+    g.g *= 1.0 - 0.08 * deep;
+    float  wh = saturate((min(sc.r, min(sc.g, sc.b)) - 0.50) / 0.35);
+    g = lerp(g, sc.rgb, wh);
+    g += (a - atmos(v, sv, c5.xyz, 0.0)) * (1.0 - wh) * saturate(1.0 - c11.x);   // sun glow / twilight only
+    float3 outc = lerp(g, a, c11.x);
     return float4(lerp(sc.rgb, outc, m), 1.0);
 }
 )HLSL";
@@ -766,7 +764,7 @@ static void DrawOverlay(IDirect3DDevice9* d) {
 
     // cloud shader constants (registers c7..c14)
     bool doClouds = g.cloudsOn && !g.zUp && rPS3 && rCloudSurf && rCloudTex && rVol && g_havePos;
-    float K2[9][4] = { {0,0,0,0}, {0,0,0,0}, {0,0,0,0}, {0,0,0,0}, {0,0,0,0}, {0,0,0,0}, {0,0,0,0}, {0,0,0,0}, {0.14f,0.27f,0.40f,0.04f} };
+    float K2[8][4] = { {0,0,0,0}, {0,0,0,0}, {0,0,0,0}, {0,0,0,0}, {0,0,0,0}, {0,0,0,0}, {0,0,0,0}, {0,0,0,0} };
     K2[4][1] = (float)rCloudW; K2[4][2] = (float)rCloudH;
     K2[7][1] = g.enhStr; K2[7][2] = g.enhContrast;
     if (doClouds) {
@@ -819,7 +817,7 @@ static void DrawOverlay(IDirect3DDevice9* d) {
             d->SetVertexShader(0);
             d->SetPixelShader(rPS3);
             d->SetPixelShaderConstantF(0, &K[0][0], 7);
-            d->SetPixelShaderConstantF(7, &K2[0][0], 9);
+            d->SetPixelShaderConstantF(7, &K2[0][0], 8);
             d->SetFVF(D3DFVF_XYZRHW | D3DFVF_TEX1);
             float cw = (float)rCloudW, ch = (float)rCloudH;
             Vtx cq[4] = {
@@ -863,7 +861,7 @@ static void DrawOverlay(IDirect3DDevice9* d) {
         d->SetVertexShader(0);
         d->SetPixelShader(rPS);
         d->SetPixelShaderConstantF(0, &K[0][0], 7);
-        d->SetPixelShaderConstantF(7, &K2[0][0], 9);
+        d->SetPixelShaderConstantF(7, &K2[0][0], 8);
         d->SetFVF(D3DFVF_XYZRHW | D3DFVF_TEX1);
 
         float w = (float)bd.Width, h = (float)bd.Height;
@@ -1408,7 +1406,7 @@ BOOL WINAPI DllMain(HINSTANCE h, DWORD reason, LPVOID) {
         sprintf(g_ini, "%s\\skyscatter.ini", g_dir);
         char lp[MAX_PATH]; sprintf(lp, "%s\\skyscatter.log", g_dir);
         g_log = fopen(lp, "w");
-        Log("SkyScatter v0.9.0 loaded");
+        Log("SkyScatter v0.8.0 loaded");
     }
     return TRUE;
 }
